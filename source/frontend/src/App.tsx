@@ -3,6 +3,7 @@ import { Check, CircleAlert, TriangleAlert } from 'lucide-react';
 import { subscribeEvents, watchServer } from './api/events';
 import { SIZE, isReferenceOpen, keyOf, useStudio } from './store/studioStore';
 import { useShortcuts } from './lib/shortcuts';
+import { watchLeaving } from './lib/leaving';
 import { useWindowSize } from './lib/viewport';
 import { NARROW, between } from './lib/panels';
 import { LANE, LANE_FROM, PAPER_MIN, splitPanes } from './lib/panes';
@@ -83,21 +84,28 @@ function handleEvent(event: StudioEvent) {
   }
 }
 
-/** サーバーが止まっている間は、一番上に出し続ける。設定などの窓より手前に置く */
+const STORAGE = {
+  full: '保存できていません。このページを開いたまま、パソコンの空き容量を作ってください。閉じると消えます。',
+  failed: '保存できていません。自動でやり直しています。このページを開いたままにしてください。閉じると消えます。',
+  stopped: '動かなくなりました。ページを読み込み直してください。',
+};
+
+/** サーバーが止まっている間と、保存先が断っている間は、一番上に出し続ける。設定などの窓より手前に置く */
 function ServerBar() {
   const connection = useStudio((s) => s.connection);
   const booted = useStudio((s) => s.booted);
   // 開いている途中は、まだ保存する物がない。切れたと見せていなければ、戻ったとも言わない
   const told = useRef(false);
+  const storage = useStudio((s) => s.storage);
   if (connection === 'online') told.current = false;
   else if (booted && connection === 'offline') told.current = true;
-  if (connection === 'online' || !told.current) return null;
-  const restored = connection === 'restored';
+  if (!storage && (connection === 'online' || !told.current)) return null;
+  const restored = !storage && connection === 'restored';
   const Icon = restored ? Check : TriangleAlert;
   return (
     <div role="status" className="relative z-[60] flex h-9 shrink-0 items-center justify-center gap-2 border-b border-(--t3-line) bg-(--t3-hover) px-3 text-[12px] font-medium">
       <Icon size={16} strokeWidth={1.75} aria-hidden className={restored ? 'shrink-0' : 'shrink-0 text-(--t3-warn)'} />
-      {restored ? 'つなぎ直して保存しました' : '保存できません。つなぎ直しています…'}
+      {storage ? STORAGE[storage] : restored ? 'つなぎ直して保存しました' : '保存できません。つなぎ直しています…'}
     </div>
   );
 }
@@ -168,17 +176,7 @@ export default function App() {
   }, []);
 
   // 閉じる前に、書きかけがあれば止める
-  useEffect(() => {
-    const before = (e: BeforeUnloadEvent) => {
-      const s = useStudio.getState();
-      const dirty = s.inflight > 0 || s.saveState === 'error'
-        || [s.unsavedDrafts, s.issueDrafts, s.commentDrafts, s.overallDrafts, s.answerDrafts, s.transcriptDrafts]
-          .some((d) => Object.keys(d).length > 0);
-      if (dirty) e.preventDefault();
-    };
-    window.addEventListener('beforeunload', before);
-    return () => window.removeEventListener('beforeunload', before);
-  }, []);
+  useEffect(watchLeaving, []);
 
   /** 左に答案、右に解答解説 */
   const two = referenceOpen;

@@ -1,26 +1,27 @@
 /** いま出すカード（枠・指摘・講評・点と設問）と、カードの場所がない時に解答解説の上に置く「合計」の行 */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { openAssignment, useStudio } from '../store/studioStore';
-import { composeAhead, pointAhead, useAhead, writeAhead } from '../lib/typeAhead';
-import { AutoTextarea, FloatingCard } from '../ui';
+import { emptyText, openAssignment, useStudio } from '../store/studioStore';
+import { composeAhead, enterAhead, useAhead, writeAhead } from '../lib/typeAhead';
+import { FloatingCard } from '../ui';
 import { FloatingScoreCard } from './FloatingScoreCard';
 import { OverallCard } from './OverallCard';
 import { FieldInspector } from './inspector/FieldInspector';
 import { FindingForm } from './inspector/FindingForm';
+import { FindingText } from './inspector/FindingText';
+
+const NONE = emptyText();
 
 /** なぞってから指摘の欄が出るまでに打った物。できた指摘へ、このまま入る */
 function AheadCard({ height }: { height: number | null }) {
   const now = useAhead((s) => s.now);
-  const point = pointAhead(now);
+  const point = now?.point;
   // どの設問かはまだ分からない。○×・加点もある課題では、引く点か取れた点か決まらないので、数だけを出す
   const plain = useStudio((s) => !!openAssignment(s)?.questions.some((q) => q.method !== '減点'));
   return (
     <FloatingCard aria-label="指摘" data-ahead style={{ minHeight: height ?? undefined }}>
       <div style={{ padding: 12 }}>
         <div className="t3-num" style={{ height: 24, fontWeight: 500 }}>{point && (plain ? point : point === '0' ? '減点なし' : `−${point}`)}</div>
-        <AutoTextarea aria-label="指摘の文" style={{ minHeight: 116 }} value={now?.text ?? ''} onChange={(e) => writeAhead(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !now?.text && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}
-          onCompositionStart={() => composeAhead(true)} onCompositionEnd={() => composeAhead(false)} />
+        <FindingText kind="通常" text={NONE} onWrite={() => {}} ahead={{ onRaw: writeAhead, onEnter: enterAhead, onCompose: composeAhead }} />
       </div>
     </FloatingCard>
   );
@@ -32,7 +33,7 @@ export function WorkCard({ rest = true }: { rest?: boolean }) {
   const writing = useStudio((s) => !!s.pending || !!s.selectedIssueId);
   const notes = useStudio((s) => s.notesOpen);
   const snapping = useStudio((s) => s.isSnapping);
-  const ahead = useAhead((s) => !!s.now && (s.now.text !== null || pointAhead(s.now) !== null));
+  const ahead = useAhead((s) => !!s.now && (s.now.text !== null || s.now.point !== null));
   /** 指摘のカードの高さ。続けて次をなぞった時、語が決まるまでの一瞬、点のカードに替えず同じ大きさで待つ */
   const box = useRef<HTMLDivElement>(null);
   const last = useRef<number | null>(null);

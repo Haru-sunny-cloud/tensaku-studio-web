@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Circle, X } from 'lucide-react';
 import { create } from 'zustand';
-import { hasContent, keyOf, useCurrent, useStudio, type PendingIssue } from '../../store/studioStore';
+import { hasContent, keyOf, useCurrent, useStudio, withWaiting, type PendingIssue } from '../../store/studioStore';
 import { assignmentOf, questionName } from '../../lib/labels';
 import { CONTROL_SIZE, isBlank, itemState, nextOpen, placeControls, questionPoints, toJudgement, type ItemState, type Placed } from '../../lib/paperScore';
 import { isCorrect, unmarkedOf, useUnmarked } from '../../lib/unmarked';
@@ -16,7 +16,7 @@ import { Input, cx } from '../../ui';
 function stateOf(q: Question, item: RubricItem): ItemState {
   const s = useStudio.getState();
   const key = keyOf(s.project!.id, s.answerId!);
-  return itemState(q, item, s.envelopes[key].answer, s.judgementDrafts[`${key}/${item.id}`]);
+  return itemState(q, item, withWaiting(s.envelopes[key].answer, s.unsavedDrafts[key]), s.judgementDrafts[`${key}/${item.id}`]);
 }
 function isOpen(q: Question): boolean {
   if (q.method !== '減点') return q.items.some((i) => stateOf(q, i).earned === null);
@@ -34,8 +34,8 @@ export function judge(q: Question, item: RubricItem, earned: number | null) {
   const now = stateOf(q, item);
   // この項目の点を、書きかけの指摘が決めている（まだ届いていないだけ）
   const draft = s.unsavedDrafts[keyOf(s.project!.id, s.answerId!)]?.find((d) => d.item_id === item.id && d.deduction !== null && hasContent(d));
-  if (draft) { s.openDraft(draft.id); return; }
   s.setActiveQuestion(q.id, false);
+  if (draft) { s.openDraft(draft.id); return; }
   if (now.by === 'finding') { s.selectIssue(now.issueId!, false); return; }
   if (now.earned === earned) return;
   const next = toJudgement(item, earned);
@@ -44,7 +44,7 @@ export function judge(q: Question, item: RubricItem, earned: number | null) {
 
 /** 開いている項目の一覧。at は、キーで付ける項目（省くと、まだの1つ目） */
 const useList = create<{ open: string | null; at: string | null }>(() => ({ open: null, at: null }));
-const closeList = () => useList.setState({ open: null, at: null });
+export const closeList = () => useList.setState({ open: null, at: null });
 
 function advance(from: Question, questions: Question[]) {
   const next = nextOpen(questions, from.id, isOpen);

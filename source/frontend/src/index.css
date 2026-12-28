@@ -44,10 +44,14 @@
   .paper-line { fill: none; stroke: var(--paper-red); stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
   .paper-hit { fill: none; stroke: transparent; stroke-width: 11; pointer-events: stroke; cursor: pointer; }
   .paper-text {
-    fill: var(--paper-red); font-family: "Tensaku Inter", "Tensaku Zen Maru", "Hiragino Maru Gothic ProN", sans-serif;
+    fill: var(--paper-red); font-family: "Tensaku Inter", "Tensaku Zen Maru", "Tensaku Noto", "Hiragino Maru Gothic ProN", sans-serif;
     font-size: 9px; paint-order: stroke; stroke: rgb(255 255 255 / .92); stroke-width: 2.4px; stroke-linejoin: round;
     cursor: pointer; user-select: none;
   }
+  /* 返却PDFは、1字ずつ決まった幅で並ぶ。画面だけの字詰め（To・AV など）・合字・約物の詰め・和英の間の空きを入れない */
+  .paper-ink text, .paper-text, .t3-sheet-overall { font-kerning: none; font-variant-ligatures: none; text-spacing-trim: space-all; text-autospace: no-autospace; }
+  /* WebKit は、字の塗りだけを画素に寄せて置き、縁の線とずれて白い筋が出る。ごくわずかに回すと、寄せなくなる（ずれは紙の端で 0.02pt まで） */
+  .paper-ink { rotate: .001deg; }
   /* 返却PDFと同じ赤入れ。書き直している文だけ、次の組版が届くまで薄くする */
   .paper-ink text { white-space: pre; user-select: none; pointer-events: none; }
   .paper-ink .is-old { opacity: .3; }

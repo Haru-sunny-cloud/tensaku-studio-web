@@ -57,7 +57,7 @@ describe('なぞれば指摘が付くことの案内', () => {
     expect(hint()).toBe(false);
   });
   it('書き始めた時・枠を直している時・枠を探している時は出さない', async () => {
-    await show(AnswerCanvas, {}, {}, { unsavedDrafts: { 'p1/a1': [{ ...issue, chosen: false }] } });
+    await show(AnswerCanvas, {}, {}, { unsavedDrafts: { 'p1/a1': [{ ...issue, chosen: false, text: { on_answer: '語の形です。', rule: '', why: '' } }] } });
     expect(hint()).toBe(false);
     await show(AnswerCanvas, {}, {}, { mode: 'adjust' });
     expect(hint()).toBe(false);
@@ -136,6 +136,13 @@ describe('下線の両端の丸', () => {
     expect(0.2 * 595 - start[0]).toBeLessThan(4);
     expect(end[1] - 0.4 * 595).toBeLessThan(4);
     expect(end[1] - end[0]).toBeGreaterThan(15);
+  });
+  it('字の上には広げない。同じ書き始めから2件目をなぞっても、1件目の端をつかまない', async () => {
+    await reach(0.4);
+    for (const g of box.querySelectorAll('.paper-handle')) {
+      const dot = g.querySelector('circle')!;
+      expect(Number(dot.getAttribute('cy')) - Number(g.querySelector('rect')!.getAttribute('y'))).toBeLessThan(4);
+    }
   });
   it('1字の線でも、両方の丸をつかめる', async () => {
     const [start, end] = await reach(0.215);

@@ -3,7 +3,7 @@ import { loadPyodide } from 'https://cdn.jsdelivr.net/pyodide/v0.29.0/full/pyodi
 
 const role = new URL(self.location.href).searchParams.get('role');
 const here = new URL('./', self.location.href);
-let py, runtime, saving = null, dirty = false;
+let py, runtime, saving = null, dirty = false, failed = false, later = 0, wait = 3000;
 const asked = new Map();
 const warn = (detail) => self.postMessage({ type: 'warn', detail: String(detail).slice(-1500) });
 self.addEventListener('unhandledrejection', (e) => warn(e.reason));
@@ -11,21 +11,23 @@ let count = 0;
 
 /** 読み取りの係。2つに分けて、同時に読む */
 const readers = [];
+let hired = 0;
 function hireReaders() {
-  if (!readers.length) {
+  if (!readers.length && hired < 6) {
     for (let i = 0; i < 2; i++) {
+      hired++;
       const w = new Worker(new URL('ocr.js', self.location.href), { type: 'module' });
       w.busy = 0;
       w.onmessage = ({ data }) => { w.busy--; asked.get(data.id)?.(data.failed ? undefined : py.toPy([data.best, data.sure])); asked.delete(data.id); if (data.failed) warn(data.failed); };
-      w.onerror = (e) => { warn(`読み取りの係: ${e.message}`); w.broken = true; for (const [id, f] of asked) if (w.ids?.has(id)) { f(undefined); asked.delete(id); } };
+      w.onerror = (e) => { warn(`読み取りの係: ${e.message}`); readers.splice(readers.indexOf(w), 1); for (const [id, f] of asked) if (w.ids?.has(id)) { f(undefined); asked.delete(id); } };
       readers.push(w);
     }
   }
 }
 const read = (width, bytes) => new Promise((done) => {
   hireReaders();
+  if (!readers.length) { done(undefined); return; }
   const w = readers.reduce((a, b) => (b.busy < a.busy ? b : a));
-  if (w.broken) { done(undefined); return; }
   const id = ++count;
   asked.set(id, done);
   (w.ids ??= new Set()).add(id);
@@ -35,18 +37,51 @@ const read = (width, bytes) => new Promise((done) => {
   w.postMessage({ id, width, x }, [x.buffer]);
 });
 
+const rest = (ms) => new Promise((done) => setTimeout(done, ms));
 const sync = (load) => new Promise((done, fail) => py.FS.syncfs(load, (e) => (e ? fail(e) : done())));
-/** 変わった所だけを、ブラウザの保存場所（IndexedDB）へ写す */
+/** 切れた接続は、覚えられたまま使われ続ける。捨てて、次に開き直す */
+function reconnect() {
+  const { dbs } = py.FS.filesystems.IDBFS;
+  for (const name of Object.keys(dbs)) { try { dbs[name].close(); } catch { /* もう切れている */ } delete dbs[name]; }
+}
+/** 保存場所とのやりとり1回。返事が来ないままになることがあるので、待つ長さを決めておく */
+async function exchange(load) {
+  let timer;
+  try {
+    await Promise.race([sync(load), new Promise((_, fail) => { timer = setTimeout(() => fail(new Error('保存場所から返事がありません')), 30000); })]);
+  } catch (e) { reconnect(); throw e; } finally { clearTimeout(timer); }
+}
+/**
+ * 変わった所だけを、ブラウザの保存場所（IndexedDB）へ写す。断られたら、すぐに2回やり直し、それでもだめなら画面に言う。
+ * その後も、間を空けてやり直し続ける。待つ人は、だめと分かった所で先へ進む（直した物は、ここには残っている）。
+ */
 function save() {
   dirty = true;
   saving ??= (async () => {
+    clearTimeout(later);
     try {
-      while (dirty) { dirty = false; await sync(false); }
+      for (let n = 0; dirty;) {
+        dirty = false;
+        try { await exchange(false); n = 0; } catch (e) {
+          dirty = true;
+          if (failed || ++n > 2) throw e;
+          await rest(150 * n);
+        }
+      }
+      failed = false;
+      wait = 3000;
       self.postMessage({ type: 'saved' });
-    } catch { self.postMessage({ type: 'save-failed' }); } finally { saving = null; }
+    } catch (e) {
+      failed = true;
+      self.postMessage({ type: 'save-failed', full: e?.name === 'QuotaExceededError', detail: String(e?.message ?? e) });
+      later = setTimeout(save, wait);
+      wait = Math.min(30000, wait * 2);
+    } finally { saving = null; }
   })();
   return saving;
 }
+/** Python が壊れて、もう何も受け付けない */
+const isDead = (e) => !!e?.pyodide_fatal_error || /fatally failed/i.test(String(e));
 
 /** 初めに受け取る物の大きさの合計（Pyodide 0.29.0 の本体と、下の loadPackage の物）。版か物を替えたら、測り直す */
 const PARTS = 47_558_658;
@@ -80,7 +115,9 @@ async function boot() {
   await py.loadPackage(['pymupdf', 'opencv-python', 'numpy', 'pydantic', 'pillow', 'fastapi', 'starlette', 'ssl'], { messageCallback() {} });
   stop();
   step(2, 1);
-  const zip = await (await fetch(new URL(`app.zip?v=${new URL(self.location.href).searchParams.get('v')}`, here))).arrayBuffer();
+  const got = await fetch(new URL(`app.zip?v=${new URL(self.location.href).searchParams.get('v')}`, here));
+  if (!got.ok) throw new Error(`app.zip ${got.status}`);
+  const zip = await got.arrayBuffer();
   py.FS.mkdir('/app');
   py.unpackArchive(zip, 'zip', { extractDir: '/app' });
   py.FS.symlink('legacy_tools', '/app/engine/道具');
@@ -88,7 +125,7 @@ async function boot() {
   if (role === 'ui') {
     py.FS.mkdir('/data');
     py.FS.mount(py.FS.filesystems.IDBFS, {}, '/data');
-    await sync(true);
+    await exchange(true).catch(() => exchange(true)).catch((e) => { throw new Error(`STORAGE ${e?.message ?? e}`); });
   }
   await py.runPythonAsync(`
 import os, sys
@@ -129,6 +166,7 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ type: 'response', id: data.id, status, headers: sent, body: bytes }, [bytes.buffer]);
     } catch (e) {
       self.postMessage({ type: 'response', id: data.id, status: 500, headers: [], body: new Uint8Array(), detail: String(e).slice(-1500) });
+      if (isDead(e)) self.postMessage({ type: 'dead' });
     } finally { body.destroy(); headers.destroy(); }
   } else if (data.type === 'listen') {
     // Python の待ち受けは、then を付けて初めて動き出す
@@ -145,7 +183,7 @@ self.onmessage = async ({ data }) => {
     try {
       const made = runtime.compose_job(data.project, data.settings, data.answer, pdf.tobytes());
       if (made) { zip = made.toJs(); made.destroy(); }
-    } catch (e) { warn(e); } finally { pdf.destroy(); }
+    } catch (e) { warn(e); if (isDead(e)) self.postMessage({ type: 'dead' }); } finally { pdf.destroy(); }
     self.postMessage({ type: 'built', id: data.id, zip });
   }
 };

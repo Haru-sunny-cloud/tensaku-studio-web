@@ -165,7 +165,7 @@ export interface Placed { question: Question; page: number; kind: ControlKind; l
 const byPlace = (a: Field, b: Field) => a.page - b.page || a.box[1] - b.box[1] || a.box[0] - b.box[0];
 const hits = (a: Box, b: Box) => Math.min(a[2], b[2]) - Math.max(a[0], b[0]) > 1 && Math.min(a[3], b[3]) - Math.max(a[1], b[1]) > 1;
 
-/** 得点欄の真ん中。得点欄がなければ、1つ目の解答欄の右の端（右が空いていれば、そのすぐ外）。width・height は紙の大きさ（px） */
+/** 得点欄に重ねる（広ければ左の端をそろえ、入るなら真ん中）。得点欄がなければ、1つ目の解答欄の右の端（右が空いていれば、そのすぐ外）。width・height は紙の大きさ（px） */
 export function placeControls(questions: Question[], fields: Field[], width: number, height: number): Placed[] {
   const live = fields.filter((f) => !f.deleted).sort(byPlace);
   const px = (f: Field): Box => [f.box[0] * width, f.box[1] * height, f.box[2] * width, f.box[3] * height];
@@ -197,9 +197,9 @@ export function placeControls(questions: Question[], fields: Field[], width: num
     let best: Box;
     if (field.role === 'score') {
       const center = at((box[0] + box[2] - w) / 2);
-      // 生徒の字に掛かるなら、得点欄の左の端から右へ出す
+      // 得点欄より広いボタンは、左の端をそろえて右へ出す。左へ出すと、枠からはみ出した生徒の字を隠す
       const aside = at(box[0]);
-      best = !free(center, answers) && free(aside, answers) ? aside : center;
+      best = w > box[2] - box[0] && (free(aside, here.filter((f) => f !== field)) || !free(center, answers)) ? aside : center;
     } else {
       const outside = at(box[2] + 4);
       best = free(outside, here) ? outside : at(box[2] - w - 2);

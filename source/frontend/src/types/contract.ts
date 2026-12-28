@@ -639,6 +639,7 @@ export interface Health {
   engine_ok: boolean;
   ocr: "ready" | "loading" | "disabled" | "unavailable";
   problems: string[];
+  unreadable?: number;
 }
 export interface AnswerUpdatedEvent {
   type: "answer.updated";

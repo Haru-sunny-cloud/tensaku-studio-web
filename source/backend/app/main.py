@@ -42,6 +42,7 @@ from .models import (
     SampleImportRequest, SampleInfo, Score, Settings, SheetTemplate, SnapAdjustRequest, SnapCreateRequest, SnapCreateResponse, SnapLettersRequest, SnapRequest, SnapResponse, Target,
     TemplateCreate, TemplateUpdate, TranscriptInput,
 )
+from .pdf_kind import PdfKind, pdf_kind
 from .settings import DATA_DIR, ENGINE_DIR, ROOT, load_settings, save_settings
 from .storage import MAX_PDF_BYTES, Store, find_answer, find_assignment, inspect_pdf, not_found, sha256
 
@@ -424,7 +425,8 @@ def health(studio: S) -> Health:
         studio.settings()
     except StudioError as e:
         problems.append(f"{e.message}{e.fix}")
-    return Health(status="degraded" if problems else "ok", engine_ok=engine_ok, ocr=studio.ocr.status, problems=problems)
+    return Health(status="degraded" if problems else "ok", engine_ok=engine_ok, ocr=studio.ocr.status, problems=problems,
+                  unreadable=studio.store.unreadable)
 
 
 @router.get("/settings")
@@ -565,11 +567,12 @@ def read_sheet_progress(studio: S, ticket: str) -> dict[str, Any]:
     return {"done": done, "total": total}
 
 
-@router.post("/check-pdf", status_code=204)
-def check_pdf(file: Annotated[UploadFile, File()], answer_sheet: bool = True) -> Response:
-    """受け取れる PDF かを、課題を作る前に確かめる。だめなら、答案を受け取る時と同じ理由で断る。何も保存しない。"""
-    inspect_pdf(file.file.read(MAX_PDF_BYTES + 1), answer_sheet=answer_sheet)
-    return Response(status_code=204)
+@router.post("/check-pdf")
+def check_pdf(file: Annotated[UploadFile, File()], answer_sheet: bool = True) -> dict[str, PdfKind]:
+    """受け取れる PDF かを、課題を作る前に確かめる。だめなら、答案を受け取る時と同じ理由で断る。答案か解答解説かも返す。何も保存しない。"""
+    data = file.file.read(MAX_PDF_BYTES + 1)
+    inspect_pdf(data, answer_sheet=answer_sheet)
+    return {"kind": pdf_kind(data)}
 
 
 @router.post("/answer-key-drafts", status_code=201)

@@ -17,6 +17,8 @@ const A4 = { width: 595, height: 842 };
 const sizes = new Map<string, typeof A4>();
 /** 手で動かしたままの所（KeyPages の here）。設問が替わるまで、設問の場所へ戻さない */
 let moved = '';
+/** 人が動かして、採点基準の節を見ている解答解説。次の設問も、採点基準の所を出す */
+const judging = new Set<string>();
 
 /** いまの設問に入力してある問題・模範解答・採点基準。減点の上限や、自動で付く「正答」だけなら出さない */
 function Typed({ assignment, open }: { assignment: Assignment; open: boolean }) {
@@ -64,20 +66,26 @@ function KeyImage({ n, src, onLoad }: { n: number; src: string; onLoad: (img: HT
 }
 
 interface Spot { page: number; y: number }
+type Place = Spot & { basis: Spot | null };
+/** 見ている線の下に、これだけ（紙の高さに対する割合）は見えている */
+const SEEN = 0.35;
+const isBefore = (a: Spot, b: Spot) => a.page < b.page || (a.page === b.page && a.y < b.y);
 
 /**
  * 解答解説の紙。spot を渡すと、設問が替わるたび（turn が進むたび）に、その場所を出す。
  * 手で動かした後は、設問が替わるまで動かさない。
  */
-export function KeyPages({ place, count, url, spot, turn, over = false }: {
+export function KeyPages({ place, count, url, spot, turn, over = false, onMove }: {
   place: string; count: number; url: (n: number, dpi: 144 | 200) => string; spot?: Spot; turn?: number; over?: boolean;
+  /** 人が動かした後の場所 */
+  onMove?: (at: Spot) => void;
 }) {
   const reconnects = useStudio((s) => s.reconnects);
   const [, redraw] = useState(0);
   const sizeAt = (n: number) => sizes.get(`${place}/${n}`) ?? sizes.get(`${place}/1`) ?? A4;
   const first = sizeAt(1);
   const here = `${place}/${turn}`;
-  const v = usePdfViewport('reference', { place, pageCount: count, pageWidth: first.width, pageHeight: first.height, remember: true, over, onView: () => { moved = here; } });
+  const v = usePdfViewport('reference', { place, pageCount: count, pageWidth: first.width, pageHeight: first.height, remember: true, over, onView: (at) => { moved = here; onMove?.(at); } });
 
   // 閉じて開き直した時の、手で動かした場所は、紙（remember）が覚えている
   useLayoutEffect(() => {
@@ -118,15 +126,19 @@ function Pages({ pid, assignment, count, version, over }: { pid: string; assignm
   const active = useStudio((s) => s.activeQuestionId);
   const turn = useStudio((s) => s.questionTurn);
   // 採点基準に載った解答例か、解答の節。目安なので、なくてよい
-  const [found, setFound] = useState<Record<string, Spot>>({});
+  const [found, setFound] = useState<Record<string, Place>>({});
   const ids = assignment.questions.map((q) => q.id).join('\n');
   useEffect(() => {
     let alive = true;
     api.answerKeyPlaces(pid, assignment.id).then((r) => { if (alive) setFound(r); }).catch(() => {});
     return () => { alive = false; };
   }, [pid, assignment.id, version, ids]);
+  const place = `${pid}/${assignment.id}/${version}`;
+  const at = active ? found[active] : undefined;
+  const start = Object.values(found).flatMap((p) => p.basis ?? []).reduce<Spot | null>((a, b) => (a && isBefore(a, b) ? a : b), null);
   return (
-    <KeyPages place={`${pid}/${assignment.id}/${version}`} count={count} over={over} spot={active ? found[active] : undefined} turn={turn}
+    <KeyPages place={place} count={count} over={over} spot={(judging.has(place) && at?.basis) || at} turn={turn}
+      onMove={(to) => { if (start && !isBefore({ page: to.page, y: to.y + SEEN }, start)) judging.add(place); else judging.delete(place); }}
       url={(n, dpi) => urls.answerKeyPage(pid, assignment.id, n, dpi, version)} />
   );
 }

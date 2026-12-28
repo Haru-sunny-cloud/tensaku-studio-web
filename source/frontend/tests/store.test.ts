@@ -180,6 +180,26 @@ describe('枠の外の指摘', () => {
   });
 });
 
+describe('もう指摘がある1語をなぞる', () => {
+  const again = async (another?: boolean) => {
+    seed([field('f1', '9', '英文', 0.1)]);
+    const old = { id: 'old', question_id: '9', item_id: null, section_id: null, kind: '通常', deduction: 2, text: { correct_form: '', rule: '', why: '' }, target: { field_id: 'f1', type: 'spans', mark: 'underline', spans: [{ line: 0, x0: 0.2, x1: 0.3 }], text: '', text_source: null } };
+    useStudio.setState({ envelopes: { [KEY]: { ...env(), answer: { ...env().answer, issues: [old] } } } } as never);
+    server.snap.mockResolvedValue({ question_id: '9', target: old.target, confidence: 'high', reasons: [], text_candidates: [], alternatives: [], units: [{ line: 0, x0: 0.2, x1: 0.3 }], existing_issue_ids: ['old'] });
+    await studio().snapSelection({ page: 1, rect: [0.2, 0.1, 0.3, 0.12], start: [0.2, 0.1], end: [0.3, 0.12], unit: 'auto', another });
+  };
+  it('その指摘を開いたまま、もう一度なぞったら、2件目を始める', async () => {
+    await again(true);
+    expect(studio().pending).toMatchObject({ question_id: '9', deduction: null });
+    expect(studio().selectedIssueId).not.toBe('old');
+  });
+  it('そうでなければ、前の指摘を開く', async () => {
+    await again();
+    expect(studio().pending).toBeNull();
+    expect(studio().selectedIssueId).toBe('old');
+  });
+});
+
 describe('○×を付けた後の指摘', () => {
   const snapTo = async (judgement: object | null) => {
     seed([field('f1', '9', '記号', 0.1)]);

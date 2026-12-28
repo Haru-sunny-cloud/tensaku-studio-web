@@ -21,7 +21,8 @@ import { focusField } from '../../lib/focusCheck';
 import { useShown } from '../../lib/heldMarks';
 import { questionAt } from '../../lib/writingRoom';
 import { movedTo, turnWhole } from '../../store/wholeField';
-import { withAhead } from '../../lib/typeAhead';
+import { holdWhile, inOrder } from '../../lib/inOrder';
+import { leaveField, withAhead } from '../../lib/typeAhead';
 import { Button, Waiting, cx } from '../../ui';
 
 export function pointIn(el: Element, clientX: number, clientY: number): Point {
@@ -124,6 +125,8 @@ export function PageView({ width, page: ownPage }: {
   const outsidePage = useStudio((s) => s.outside?.page);
 
   const svg = useRef<SVGSVGElement>(null);
+  /** 待たせた操作は、その時の画面の物で行う */
+  const later = useRef<{ openMark: (id: string) => void; finish: (now: Drag) => void }>({ openMark: () => {}, finish: () => {} });
   const [drag, setDrag] = useState<Drag | null>(null);
   /** 離してから下線が決まるまで残す色と跡 */
   const [settling, setSettling] = useState<{ trace: Drag; picked: Picked | null } | null>(null);
@@ -272,9 +275,10 @@ export function PageView({ width, page: ownPage }: {
   };
 
   /** その語に付いている指摘。いくつもあれば、押すたびに次へ移る */
-  const markAt = ({ field, units: [u] }: Picked): string | null => {
-    const here = marks.filter((m) => m.field.id === field.id && m.target.type === 'spans' && m.target.spans.some((s) =>
+  const marksAt = ({ field, units: [u] }: Picked) => marks.filter((m) => m.field.id === field.id && m.target.type === 'spans' && m.target.spans.some((s) =>
       s.line === u.line && Math.min(s.x1, u.x1) - Math.max(s.x0, u.x0) >= 0.5 * Math.min(s.x1 - s.x0, u.x1 - u.x0)));
+  const markAt = (picked: Picked): string | null => {
+    const here = marksAt(picked);
     if (!here.length) return null;
     return here[(here.findIndex((m) => m.selected) + 1) % here.length].id;
   };
@@ -296,29 +300,31 @@ export function PageView({ width, page: ownPage }: {
     return true;
   };
 
-  const trace = (now: Drag, picked: Picked | null) => {
-    const mark = { trace: now, picked };
+  const trace = (now: Drag, picked: Picked | null, another = false) => {
+    const mark = { trace: now, picked, another };
     setSettling(mark);
-    return withAhead(() => settle(mark));
+    if (retargetId) inOrder(() => void holdWhile(settle(mark)));
+    else withAhead(() => settle(mark));
   };
-  const settle = async (mark: { trace: Drag; picked: Picked | null }) => {
+  const settle = async (mark: { trace: Drag; picked: Picked | null; another: boolean }) => {
     const { trace: now, picked } = mark;
     const g = readGesture(now, width, height);
     const unit = now.alt ? 'char' as const : 'auto' as const;
-    const args = picked ? { page, ...snapArgs(picked), unit } : { page, rect: g.rect, start: g.start, end: g.end, unit };
+    const args = picked ? { page, ...snapArgs(picked), unit, another: mark.another } : { page, rect: g.rect, start: g.start, end: g.end, unit };
     try {
+      const retargetId = useStudio.getState().retargetId;
       if (retargetId) {
         if (!(await retarget(retargetId, picked))) await snapSelection(args);
         return;
       }
       leaveFinding();
       await snapSelection(args);
-      if (!picked) return;
+      if (!picked && g.click) return;
       // なぞった所に前の指摘があっても、開かずに新しい指摘にする
       const s = useStudio.getState();
       if (s.selectedIssueId && s.keyGuard?.id === s.selectedIssueId) s.keyGuard.another?.();
       const made = useStudio.getState().pending;
-      if (made && !made.saving && !sameRange(made.target, picked) && made.target.field_id === picked.field.id) {
+      if (picked && made && !made.saving && !sameRange(made.target, picked) && made.target.field_id === picked.field.id) {
         await adjustTarget(made.id, { ...made.target, type: 'spans', spans: spansOf(picked) }, false);
       }
     } finally {
@@ -329,7 +335,7 @@ export function PageView({ width, page: ownPage }: {
   const down = (e: ReactPointerEvent<SVGSVGElement>, onMark: string | null = null) => {
     if (mode !== 'annotate' || e.button !== 0) return;
     e.preventDefault();
-    (document.activeElement as HTMLElement | null)?.blur();
+    leaveField();
     e.currentTarget.setPointerCapture(e.pointerId);
     setSettling(null);
     setDrag({ path: [pointIn(e.currentTarget, e.clientX, e.clientY)], alt: e.altKey, shift: e.shiftKey, onMark });
@@ -343,7 +349,7 @@ export function PageView({ width, page: ownPage }: {
     e.stopPropagation();
     if (at?.grab && !retargetId && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      (document.activeElement as HTMLElement | null)?.blur();
+      leaveField();
       e.currentTarget.setPointerCapture(e.pointerId);
       setGrabbed({ key: at.grab, open: id, x: e.clientX, y: e.clientY, dx: 0, dy: 0, moving: false });
       return;
@@ -362,7 +368,7 @@ export function PageView({ width, page: ownPage }: {
     if (!grabbed) return false;
     setGrabbed(null);
     if (!grabbed.moving) {
-      openMark(grabbed.open);
+      inOrder(() => { leaveField(); later.current.openMark(grabbed.open); });
       return true;
     }
     const at = grabbed.key.indexOf(':');
@@ -397,7 +403,11 @@ export function PageView({ width, page: ownPage }: {
     }
     const last = { ...stretched(preview, e), held: null };
     setPreview(last);
-    void adjustTarget(last.id, last.target, !e.metaKey).finally(() => setPreview((now) => (now === last ? null : now)));
+    void adjustTarget(last.id, last.target, !e.metaKey).then(() => {
+      // 同じ書き始めから2件目をなぞったつもりで、端の丸をつかんでいることがある。黙って変えない
+      const s = useStudio.getState();
+      if (answer.issues.some((i) => i.id === last.id)) s.toast({ tone: 'info', message: '下線の範囲を変えました', latestOnly: true, action: { label: '元に戻す', run: () => s.undo() } });
+    }).finally(() => setPreview((now) => (now === last ? null : now)));
     return true;
   };
 
@@ -426,6 +436,19 @@ export function PageView({ width, page: ownPage }: {
     const now: Drag = { ...drag, path: [...drag.path, last] };
     setDrag(null);
     setHover(last);
+    // 前の操作を待つ間も、なぞった色は出しておく
+    if (!readGesture(now, width, height).click) setSettling({ trace: now, picked: pickWords(now, lines, pageFields, width, height) });
+    inOrder(() => {
+      // 待つ間に押した F で、枠を直す画面に変わっていたら、なぞったことにしない
+      if (useStudio.getState().mode !== 'annotate') { setSettling(null); return; }
+      leaveField();
+      later.current.finish(now);
+    });
+  };
+
+  /** 押した・なぞった所に応じて動く。前の操作が済んだ後の画面で決める */
+  const finish = (now: Drag) => {
+    setSettling(null);
     const { click, end } = readGesture(now, width, height);
     const picked = pickWords(now, lines, pageFields, width, height);
 
@@ -473,15 +496,19 @@ export function PageView({ width, page: ownPage }: {
       }
     }
 
-    if (picked?.units.length === 1 && !retargetId) {
+    // その語の指摘を開いたまま、同じ語をもう一度なぞったら、2件目を始める。押しただけなら、次の指摘へ移る
+    const another = !click && !retargetId && !!picked && marksAt(picked).some((m) => m.selected);
+    if (picked?.units.length === 1 && !retargetId && !another) {
       const id = markAt(picked);
       if (id) {
         openMark(id);
         return;
       }
     }
-    void trace(now, picked);
+    trace(now, picked, another);
   };
+
+  later.current = { openMark, finish };
 
   const handle = (which: 'start' | 'end') => {
     if (!handleTarget) return null;
@@ -513,8 +540,8 @@ export function PageView({ width, page: ownPage }: {
           };
           void adjustTarget(id, next, false);
         }}>
-        {/* つかめる所は、線の内側へ広く取る。外側は見える丸まで（すぐ隣の語からなぞり始められるように） */}
-        <rect x={which === 'start' ? x * W - DOT : x * W - inner} y={y * H - 7} width={DOT + inner} height={16} fill="transparent" />
+        {/* つかめる所は、見える丸と、その下だけ。字の上に広げると、同じ書き始めから2件目をなぞった時に、1件目の端をつかむ */}
+        <rect x={which === 'start' ? x * W - DOT : x * W - inner} y={y * H + 1 - DOT} width={DOT + inner} height={DOT + 9} fill="transparent" />
         <circle cx={x * W} cy={y * H + 1} r={DOT} className="handle-dot" />
       </g>
     );

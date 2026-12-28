@@ -300,6 +300,7 @@ class Store:
         self.templates = private_dir(self.data_dir / "templates")
         self._locks: dict[str, threading.RLock] = {}
         self._guard = threading.Lock()
+        self.unreadable = 0         # 一覧に出せなかった講座の数
 
     @contextmanager
     def lock(self, project_id: str):
@@ -358,16 +359,18 @@ class Store:
         atomic_write(self.project_dir(project.id) / "project.json", project.model_dump_json(indent=1).encode())
 
     def list_projects(self) -> list[ProjectSummary]:
-        found = []
+        found, unreadable = [], 0
         for path in self.workspaces.glob("*/project.json"):
             try:
                 p = self.load(path.parent.name)
             except StudioError:
+                unreadable += (path.parent / "project.json").exists()
                 continue        # 1つ壊れていても、ほかの案件は開けるようにする
             found.append(ProjectSummary(id=p.id, name=p.name, created_at=p.created_at, updated_at=p.updated_at,
                                         answer_count=len(p.answers),
                                         exported_count=(exported := sum(a.status == "exported" for a in p.answers)),
                                         completed=p.completed if p.completed is not None else 0 < len(p.answers) <= exported))
+        self.unreadable = unreadable
         return sorted(found, key=lambda s: s.updated_at, reverse=True)
 
     def create(self, data: ProjectCreate) -> Project:
@@ -655,7 +658,8 @@ class Store:
     def _remember(self, project_id: str, answer_id: str, revision: int, before: str) -> None:
         folder, stack = self._history(project_id, answer_id)
         atomic_write(folder / f"{revision}.json", before.encode())
-        stack["undo"].append(revision)
+        if stack["undo"][-1:] != [revision]:        # 答案を書けずにやり直した時は、もう入っている
+            stack["undo"].append(revision)
         stack["redo"] = []
         self._save_history(folder, stack)
 

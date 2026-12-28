@@ -8,14 +8,16 @@ import type { ProjectSummary } from '../types/contract';
 import { emptyDraft, fillFromSheet, openFor, problemOf, toAssignmentInput, type AssignmentDraft } from '../lib/assignmentDraft';
 import { uuid } from '../lib/labels';
 import { useLate } from '../lib/late';
+import { useAskOnLeave } from '../lib/leaving';
 import { splitPanes } from '../lib/panes';
 import { AssignmentForm } from './AssignmentForm';
 import { DraftKeyPane } from './ReferencePane';
 import { ResizeHandle } from './common/ResizeHandle';
-import { AnswerKeyRow, FileRow, PdfSlot, looksLikeAnswerKey, pickPdfs } from './common/PdfSlot';
-import { Box, BoxRow, Button, IconButton, Segmented, cx } from '../ui';
+import { AnswerKeyRow, FileRow, PdfSlot, pickPdfs } from './common/PdfSlot';
+import { Box, BoxRow, Button, IconButton, Notice, Segmented, cx } from '../ui';
 import { courseTitle, useSameCourse } from '../lib/sameCourse';
 import { useReadable, type Checked } from '../lib/readablePdf';
+import { useReceivedPdfs, type ReceivedPdfs } from '../lib/receivedPdfs';
 import { shortTime } from '../lib/time';
 import { CourseName } from './common/CourseName';
 
@@ -41,13 +43,16 @@ function Shell({ title, tools, children }: { title?: string; tools?: ReactNode; 
   );
 }
 
+/** リンク版の保存の場所と、消えうること（Safari は、7日間開かないサイトの保存を消す） */
+const KEPT_HERE = 'このブラウザの中だけに保存します。Safari では7日開かないと消えることがあります。終わった物は書き出してください。';
+
 /** 答案を受け取る前。題と、PDF を置く枠 */
 function Start({ title, children }: { title: string; children: ReactNode }) {
   return (
     <Shell>
       <div className="t3-scroll t3-home-scroll">
         <div className="t3-home-col"><div className="t3-home-start"><h1 className="t3-title">{title}</h1>{children}</div>
-          <p className="t3-small t3-muted mt-10 text-center">完全ローカル処理・AI不要・外部送信なし</p></div>
+          <p className="t3-small t3-muted mt-10 text-center">{import.meta.env.VITE_WEB ? KEPT_HERE : '完全ローカル処理・AI不要・外部送信なし'}</p></div>
       </div>
     </Shell>
   );
@@ -59,11 +64,12 @@ const Unreadable = ({ list }: { list: Checked['bad'] }) => (
 );
 
 /** 課題を作る画面。採点に欠かせないことだけを尋ねる */
-function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, share: readShare, missed, checked, onKey, onRemoveAnswers, onCancel }: {
+function CreateAssignment({ draft, onDraft, pdfs, error, reading, share: readShare, missed, checked, onKey, onCancel }: {
   draft: AssignmentDraft; onDraft: (next: AssignmentDraft) => void;
-  files: File[]; answerKey: File | null; error: string; reading: boolean; share: number | null; missed: boolean; checked: Checked | null;
-  onKey: (list: FileList | null) => void; onRemoveAnswers: () => void; onCancel: () => void;
+  pdfs: ReceivedPdfs; error: string; reading: boolean; share: number | null; missed: boolean; checked: Checked | null;
+  onKey: (list: FileList) => void; onCancel: () => void;
 }) {
+  const { answers: files, answerKey } = pdfs;
   const busy = useStudio((s) => s.busy);
   const noAnswers = !!checked && !checked.good.length;
   const keyFiles = useMemo(() => (answerKey ? [answerKey] : []), [answerKey]);
@@ -78,7 +84,7 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, sh
   const [apart, setApart] = useState(false);
   /** 今ある講座に足す。設問と配点は、その講座の物を使う */
   const joined = same && !apart ? same : null;
-  const problem = noAnswers ? '読める答案の PDF を入れてください。' : joined ? null : problemOf(draft);
+  const problem = pdfs.sorting ? '' : noAnswers ? '読める答案の PDF を入れてください。' : joined ? null : problemOf(draft);
   // 配点や採点のしかたを決めながら、横で解答解説を見る
   const [keyOpen, setKeyOpen] = useState(true);
   const share = useStudio((s) => s.layout.referenceShare);
@@ -98,7 +104,7 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, sh
 
   const start = async (e: FormEvent) => {
     e.preventDefault();
-    if (problem || busy || unread) return;
+    if (problem !== null || busy || unread) return;
     const s = useStudio.getState();
     if (joined) {
       await s.openProject(joined.project.id);
@@ -125,7 +131,7 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, sh
       <form className="flex min-w-0 flex-1 flex-col" onSubmit={(e) => void start(e)}>
         <div className="t3-scroll t3-home-scroll">
           <div className="t3-home-col">
-            <AssignmentForm draft={draft} onChange={onDraft} missed={missed && open.questions} reading={reading ? { ...open, late: readingLate } : undefined}
+            <AssignmentForm draft={draft} onChange={onDraft} missed={missed && open.questions} guessed={!missed && !reading} reading={reading ? { ...open, late: readingLate } : undefined}
               joined={!!joined} place={same && (
                 <BoxRow>
                   <span className="t3-box-key">入れ先</span>
@@ -135,10 +141,17 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, sh
                 </BoxRow>
               )} files={
               <>
-                <FileRow name={files[0].name} title={files.map((f) => f.name).join('\n')} removeLabel="答案を外す" disabled={!!busy} waiting={!!busy} onRemove={onRemoveAnswers}
-                  note={`${files.length > 1 ? `ほか${files.length - 1}件・` : ''}${taken ? `${taken}人分` : ''}`} />
+                {files.length > 1 && <FileRow name="答案" note={`${taken}人分`} removeLabel="答案を外す" disabled={!!busy} waiting={!!busy} onRemove={() => pdfs.remove(files)} />}
+                <div className={files.length > 1 ? 't3-files' : undefined}>
+                  {files.map((f, i) => (
+                    <FileRow key={`${f.name}-${i}`} name={f.name} note={files.length === 1 && taken ? '1人分' : undefined} unsure={pdfs.isUnsure(f)}
+                      removeLabel={files.length === 1 ? '答案を外す' : undefined} disabled={!!busy} waiting={!!busy && files.length === 1}
+                      onTurn={() => pdfs.turn(f)} onRemove={() => pdfs.remove([f])} />
+                  ))}
+                </div>
                 <Unreadable list={checked?.bad ?? []} />
-                <AnswerKeyRow file={answerKey} disabled={!!busy} waiting={!!busy} onFiles={onKey} onRemove={() => onKey(null)}
+                <AnswerKeyRow file={answerKey} disabled={!!busy} waiting={!!busy} onFiles={onKey}
+                  unsure={!!answerKey && pdfs.isUnsure(answerKey)} onTurn={() => answerKey && pdfs.turn(answerKey)} onRemove={() => answerKey && pdfs.remove([answerKey])}
                   hint={joined?.assignment.answer_key_pdf ? '登録済み（置くと差し替えます）' : undefined} />
                 <Unreadable list={badKey} />
                 {error && <BoxRow kind="sub"><span role="alert" className="t3-small t3-warn">{error}</span></BoxRow>}
@@ -151,7 +164,7 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, sh
           <div>
             <span role="status" className="t3-small t3-muted min-w-0 flex-1 truncate">{busy ?? (reading ? `答案から設問を読んでいます…${readShare === null ? '' : ` ${Math.floor(readShare * 100)}%`}` : problem) ?? ''}</span>
             <Button variant="ghost" disabled={!!busy} onClick={onCancel}>やめる</Button>
-            <Button type="submit" variant="primary" disabled={!!problem || !!busy || unread}>
+            <Button type="submit" variant="primary" disabled={problem !== null || !!busy || unread}>
               {busy && <Loader2 aria-hidden className="animate-spin" />}添削を始める
             </Button>
           </div>
@@ -208,55 +221,47 @@ function Resume() {
   );
 }
 
+const keyLeft = (kept: File) => useStudio.getState().toast({ tone: 'warn', message: '解答解説は1つだけ受け取りました。', detail: kept.name });
+
 export function HomeView() {
   const booted = useStudio((s) => s.booted);
   const offline = useStudio((s) => s.offline);
+  const unreadable = useStudio((s) => s.health?.unreadable ?? 0);
   const init = useStudio((s) => s.init);
   const samples = useStudio((s) => s.samples);
   const importSample = useStudio((s) => s.importSample);
   const busy = useStudio((s) => s.busy);
   const modalOpen = useStudio((s) => s.modal !== null);
-  const [files, setFiles] = useState<File[]>([]);
-  const [answerKey, setAnswerKey] = useState<File | null>(null);
+  const pdfs = useReceivedPdfs(keyLeft);
+  const { answers: files, answerKey } = pdfs;
+  const sorting = useLate(pdfs.sorting);
   // 答案を外して選び直しても、書いた物が残るように、ここで持つ
   const [draft, setDraft] = useState(emptyDraft);
   const [over, setOver] = useState(false);
   const [error, setError] = useState('');
+  useAskOnLeave(files.length > 0);
   const receiving = booted && !offline && !busy && !modalOpen;
 
   /** 受け取った PDF だけを返す。だめな物があれば知らせる */
   const take = (list: FileList) => {
-    const { pdfs, rejected } = pickPdfs(list);
+    const { pdfs: good, rejected } = pickPdfs(list);
     setOver(false);
-    setError(rejected && !pdfs.length ? 'PDF（1つ50MBまで）を選んでください' : '');
-    if (rejected && pdfs.length) useStudio.getState().toast({ tone: 'warn', message: `${rejected}件は取り込めません。`, detail: 'PDF（1つ50MBまで）だけを受け取りました。' });
-    return pdfs;
+    setError(rejected && !good.length ? 'PDF（1つ50MBまで）を選んでください' : '');
+    if (rejected && good.length) useStudio.getState().toast({ tone: 'warn', message: `${rejected}件は取り込めません。`, detail: 'PDF（1つ50MBまで）だけを受け取りました。' });
+    return good;
   };
-  const acceptKey = (list: FileList | null) => {
-    if (!list) {
-      setAnswerKey(null);
-      setError('');
-      return;
-    }
-    const pdfs = take(list);
-    if (pdfs.length) setAnswerKey(pdfs[0]);
-  };
-  /** 名前に「解説」があれば解答解説、ほかは答案。全部に「解説」が付く時は、課題の名前とみて答案にする */
-  const acceptAnywhere = (list: FileList) => {
-    const pdfs = take(list);
-    const keys = pdfs.filter((f) => looksLikeAnswerKey(f.name));
-    if (keys.length > 1 && keys.length === pdfs.length) {
-      setFiles(pdfs);
-      return;
-    }
-    const answers = pdfs.filter((f) => !looksLikeAnswerKey(f.name));
-    if (keys.length) setAnswerKey(keys[0]);
-    if (answers.length) setFiles(answers);
-    if (keys.length > 1) useStudio.getState().toast({ tone: 'warn', message: '解答解説は1つだけ受け取りました。', detail: keys[0].name });
-  };
+  const acceptKey = (list: FileList) => pdfs.add(take(list).slice(0, 1), 'key');
+  const acceptAnywhere = (list: FileList) => pdfs.add(take(list));
   // 答案を受け取ったら、講座名・設問番号・配点を用紙から読んで入れておく。人が書いた所は、上書きしない
   const checked = useReadable(files);
-  const sheet = checked?.good[0];
+  const lastSheet = useRef<File>(undefined);
+  // 答案を足して確かめ直している間も、読んでいる用紙はそのまま
+  const sheet = checked ? checked.good[0] : files.find((f) => f === lastSheet.current);
+  lastSheet.current = sheet;
+  const nextSheet = useRef<File>(undefined);
+  nextSheet.current = checked?.good[1];
+  const doubt = useRef(pdfs.doubt);
+  doubt.current = pdfs.doubt;
   /** 読み終えた用紙。読み取れなければ missed */
   const [read, setRead] = useState<{ sheet: File; missed: boolean } | null>(null);
   const [progress, setProgress] = useState<{ sheet: File; share: number } | null>(null);
@@ -268,7 +273,16 @@ export function HomeView() {
     const asking = window.setInterval(() => void api.readSheetProgress(ticket)
       .then(({ done, total }) => { if (alive && done !== null && total) setProgress({ sheet, share: done / total }); })
       .catch(() => undefined), 700);        // 進みが出ないだけなので知らせない
-    api.readSheet(sheet, ticket).then((got) => {
+    api.readSheet(sheet, ticket).then(async (got) => {
+      // 1つ目から読めない時は、答案でない物が先に来たのかもしれない。次の1つで読めたら、1つ目を確かめてもらう
+      const next = got.questions.length ? undefined : nextSheet.current;
+      if (next && alive) {
+        const other = await api.readSheet(next, ticket);
+        if (alive && other.questions.length) {
+          got = other;
+          doubt.current(sheet);
+        }
+      }
       if (!alive) return;
       if (got.questions.length) setDraft((d) => fillFromSheet(d, got));
       setRead({ sheet, missed: !got.questions.length });
@@ -277,8 +291,7 @@ export function HomeView() {
     return () => { alive = false; window.clearInterval(asking); };
   }, [sheet]);
   const cancel = () => {
-    setFiles([]);
-    setAnswerKey(null);
+    pdfs.clear();
     setDraft(emptyDraft());
     setError('');
   };
@@ -324,23 +337,24 @@ export function HomeView() {
 
   if (files.length) {
     return (
-      <CreateAssignment draft={draft} onDraft={setDraft} files={files} answerKey={answerKey} error={error} reading={reading} share={progress && progress.sheet === sheet ? progress.share : null} missed={!reading && !!read?.missed} checked={checked}
-        onKey={acceptKey} onRemoveAnswers={() => { setFiles([]); setError(''); }} onCancel={cancel} />
+      <CreateAssignment draft={draft} onDraft={setDraft} pdfs={pdfs} error={error} reading={reading} share={progress && progress.sheet === sheet ? progress.share : null} missed={!reading && !!read?.missed} checked={checked}
+        onKey={acceptKey} onCancel={cancel} />
     );
   }
 
   return (
     <Start title="新しい添削">
-      <PdfSlot label="PDF をここに置く" hint="答案と解答解説を一緒に置けます。押して選ぶこともできます" multiple
+      <PdfSlot label={sorting ? '取り込み中…' : 'PDF をここに置く'} hint="答案と解答解説を一緒に置けます。押して選ぶこともできます" multiple
         disabled={!booted || !!busy} over={over} onFiles={acceptAnywhere} />
       <p role="status" className={error ? 't3-small t3-warn mt-2' : undefined}>{error}</p>
       {answerKey && (
         <Box className="mt-3">
-          <FileRow name={answerKey.name} note="解答解説" disabled={!!busy} onRemove={() => acceptKey(null)}>
-            <Button size="small" variant="ghost" disabled={!!busy} onClick={() => { setFiles([answerKey]); setAnswerKey(null); }}>答案にする</Button>
+          <FileRow name={answerKey.name} note="解答解説" disabled={!!busy} onRemove={() => pdfs.remove([answerKey])}>
+            <Button size="small" variant="ghost" disabled={!!busy} onClick={() => pdfs.turn(answerKey)}>答案にする</Button>
           </FileRow>
         </Box>
       )}
+      {unreadable > 0 && <Notice className="mt-6">開けない講座が{unreadable}つあります。消えてはいません。ページを読み込み直してください。</Notice>}
       <Resume />
       {samples.length > 0 && (
         <Button size="small" variant="ghost" disabled={!!busy} className="mt-3 -ml-[11px]" onClick={() => void importSample(samples[0].id)}>

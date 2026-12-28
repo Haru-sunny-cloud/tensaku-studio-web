@@ -6,6 +6,7 @@ import { draftFrom, problemOf, toAssignmentInput, type AssignmentDraft } from '.
 import { urls } from '../api/client';
 import { KeyPages } from './ReferencePane';
 import { isHoldingInput } from '../lib/holdingInput';
+import { useAskOnLeave } from '../lib/leaving';
 import { AssignmentForm } from './AssignmentForm';
 import { Box, BoxRow, Button, Dialog, Select, cx } from '../ui';
 
@@ -20,6 +21,9 @@ export function AssignmentModal() {
   const [refused, setRefused] = useState<string | null>(null);
   const change = (next: AssignmentDraft) => { setDraft(next); setRefused(null); };
   const close = () => setModal(null);
+  const [first, setFirst] = useState(draft);
+  const changed = draft !== first;
+  useAskOnLeave(changed);
 
   if (!project || !assignment || !draft) {
     return <Dialog title="設問と配点を直す" onClose={close}><p className="t3-muted">この講座には課題がありません。</p></Dialog>;
@@ -30,7 +34,9 @@ export function AssignmentModal() {
   const choose = (id: string) => {
     if (id === chosen) return;
     setChosen(id);
-    change(draftFrom(project.assignments.find((a) => a.id === id)!));
+    const next = draftFrom(project.assignments.find((a) => a.id === id)!);
+    setFirst(next);
+    change(next);
   };
   const save = async () => {
     if (problem || busy) return;
@@ -44,7 +50,7 @@ export function AssignmentModal() {
   const form = <AssignmentForm key={assignment.id} draft={draft} onChange={change} />;
 
   return (
-    <Dialog title="設問と配点を直す" width={key ? 1240 : undefined} onClose={close} canClose={() => !isHoldingInput()}
+    <Dialog title="設問と配点を直す" width={key ? 1240 : undefined} onClose={close} canClose={() => !isHoldingInput() && !changed}
       footer={<>
         <span role={refused ? 'alert' : 'status'} className={cx('t3-small is-lines min-w-0 flex-1', refused ? 'flex items-start gap-1.5' : 't3-muted')}>
           {refused ? <><CircleAlert aria-hidden className="t3-warn mt-px" /><span className="min-w-0">{refused}</span></> : problem ?? (scored > 0 ? `この課題の答案${scored}件は、新しい配点で点を計算し直します。` : '')}

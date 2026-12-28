@@ -4,7 +4,7 @@
  */
 import { useRef, useState } from 'react';
 import { create } from 'zustand';
-import { keyOf, useCurrent, useStudio } from '../../store/studioStore';
+import { keyOf, useCurrent, useStudio, withWaiting } from '../../store/studioStore';
 import { useShown } from '../../lib/heldMarks';
 import { assignmentOf, deductionLimit, markOf } from '../../lib/labels';
 import { initialSection, rememberSection } from '../../lib/sectionMemory';
@@ -123,7 +123,9 @@ export function currentRow(pid: string, answer: Answer, question: Question, rows
 export function openFinding(): Open | null {
   const s = useStudio.getState();
   if (!s.project || !s.answerId) return null;
-  const answer = s.envelopes[keyOf(s.project.id, s.answerId)]?.answer;
+  const key = keyOf(s.project.id, s.answerId);
+  const saved = s.envelopes[key]?.answer;
+  const answer = saved && withWaiting(saved, s.unsavedDrafts[key]);
   const assignment = assignmentOf(s.project, answer);
   const pending = s.pending;
   const issue = pending ? null : answer?.issues.find((i) => i.id === s.selectedIssueId) ?? null;
@@ -264,7 +266,8 @@ export function pickPoint(row: PointRow, points: number) {
 
 let held = false;
 let waiting: (() => void) | null = null;
-export const isDigitHeld = () => held;
+/** 数字を離すのを待って、文の欄へ移る所か */
+export const focusHeld = () => held && !!waiting;
 export const holdDigit = () => { held = true; };
 export function releaseDigit() {
   held = false;
@@ -272,6 +275,8 @@ export function releaseDigit() {
   waiting = null;
   run?.();
 }
+/** 紙を押した。待っていた「文の欄へ移る」は、もうしない */
+export const dropFocus = () => { waiting = null; };
 /** 数字キーを押している間は待つ。すぐ欄へ移ると、その数字が欄に入ってしまう */
 export function whenDigitReleased(run: () => void) {
   if (held) waiting = run;
@@ -318,14 +323,16 @@ export function ScoreButtons({ issueId, question, kind, deduction, itemId, secti
   issueId: string; question: Question; kind: IssueKind; deduction: number | null;
   itemId: string | null; sectionId: string | null; fieldId: string;
 }) {
-  const { project, answer, score } = useCurrent();
+  const { project, answer: saved, score, key } = useCurrent();
+  const drafts = useStudio((s) => s.unsavedDrafts[key]);
   const { score: shown } = useShown();
   usePointKeys((s) => s.chosen);
   const unlock = useStudio((s) => s.unlockKeys);
   const [typed, setTyped] = useState<Record<string, string>>({});
   /** Enter で決めた直後の、欄を離れる動きでは決め直さない */
   const entered = useRef(false);
-  if (!answer || !project) return null;
+  if (!saved || !project) return null;
+  const answer = withWaiting(saved, drafts);
 
   const rows = pointRows(question, answer, itemId, sectionId);
   const decided = deduction !== null;

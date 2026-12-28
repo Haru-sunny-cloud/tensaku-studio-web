@@ -346,6 +346,8 @@ function PaperStage() {
     s.dismissOutside();
   };
 
+  // 下に出る知らせと重ねない
+  const noticed = useStudio((s) => s.toasts.length > 0);
   if (!answer) return null;
   /** 指摘が1件もない間だけ、なぞれば付くことを知らせる */
   const untouched = tracing && !answer.issues.length && written.length > 0 && answer.layout_status !== 'detecting';
@@ -402,7 +404,7 @@ function PaperStage() {
           ))}
         </div>
       </div>
-      {untouched && (
+      {untouched && !noticed && (
         <div className="t3-on-paper pointer-events-none absolute bottom-4 left-0 z-[5] grid justify-items-center" style={{ right: card ? CARD_SPACE : 0 }}>
           <span className="t3-waiting"><PenLine aria-hidden />答案の字をなぞると、指摘を付けられます</span>
         </div>

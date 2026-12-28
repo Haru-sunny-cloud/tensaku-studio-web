@@ -15,6 +15,7 @@ import { readableCheck } from '../../lib/buildError';
 import { blankTexts } from '../../lib/missingText';
 import type { Check, IssueKind, IssueText, Target } from '../../types/contract';
 import { Button, FloatingCard, IconButton, Input, Menu, Select } from '../../ui';
+import { focusEnd, handedText } from '../../lib/typeAhead';
 import { FindingText } from './FindingText';
 import { ScoreButtons, asksRow, notify, openFinding, pointOf, usePointKeys, whenDigitReleased } from './ScoreButtons';
 
@@ -42,7 +43,7 @@ function useIssueChecks(id: string): Check[] {
     });
 }
 
-/** 「うっかり」「判読できない」の付け外し。「…」と U・H のキーが使う */
+/** 「うっかり」「判読できない」の付け外し。「…」から選ぶ */
 export function toggleKind(kind: 'うっかり' | '判読できない') {
   const open = openFinding();
   if (!open) return;
@@ -152,7 +153,7 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
   useEffect(() => {
     if (focusRequest.target !== 'corrected' || focusRequest.nonce <= handledNonce) return;
     handledNonce = focusRequest.nonce;
-    whenDigitReleased(() => words.current?.focus({ preventScroll: true }));
+    whenDigitReleased(() => focusEnd(words.current));
   }, [focusRequest]);
 
   const setTarget = (next: Target) => {
@@ -169,6 +170,7 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
   /** 警告の頭に付く「問1（ア）: 」は、カードの見出しと同じなので省く */
   const withoutName = (m: string) => (m.startsWith(title) ? m.replace(/^[^:]*: /, '') : m);
 
+  const storage = useStudio((s) => s.storage);
   const building = useBuilding();
   const notPrinted = useNotPrinted(id);
 
@@ -181,6 +183,7 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
     if (offline && unsent) return '未保存・つながったら保存します';
     if (missing) return `${missing}がまだです`;
     if (unsent) return failed && !inflight ? '保存できませんでした' : '';
+    if (storage) return '';      // 保存できていないことは、上の帯で言っている
     return inflight ? '' : <><Tick aria-hidden style={{ width: 14, height: 14, strokeWidth: 2 }} /><span>保存しました{notPrinted ? <>・{notPrinted}</> : building && '・紙に反映中'}</span></>;
   };
 
@@ -205,13 +208,14 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
           onClick={(e) => setMenuAt(menuAt ? null : e.currentTarget)}><Ellipsis aria-hidden /></IconButton>
         {menuAt && (
           <Menu anchor={menuAt} label="ほかの操作" onClose={() => setMenuAt(null)} items={[
-            { label: 'うっかり', hint: 'U', checked: careless, onSelect: () => toggleKind('うっかり') },
-            { label: '判読できない', hint: 'H', checked: unreadable, onSelect: () => toggleKind('判読できない') },
+            { label: 'うっかり', checked: careless, onSelect: () => toggleKind('うっかり') },
+            { label: '判読できない', checked: unreadable, onSelect: () => toggleKind('判読できない') },
             'line',
             { label: indent(retargeting ? '範囲を変えるのをやめる' : '範囲を変える'), onSelect: () => actions.setRetarget(retargeting ? null : id) },
             { label: indent('消す'), onSelect: () => actions.deleteIssue(pending ? undefined : id) },
             'line',
             { label: 'くわしく書く', checked: moreOpen, onSelect: () => openMore(!moreOpen) },
+            { label: indent('設問と配点を直す…'), onSelect: () => actions.setModal('assignment') },
           ]} />
         )}
       </>}>
@@ -245,7 +249,7 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
         {unreadable ? <p style={{ ...NOTE, marginTop: 14 }}>紙には「判読できない字は採点しません。」と入ります。</p> : (
           <>
             <div style={{ height: 14 }} />
-            <FindingText ref={words} kind={kind} text={text} onWrite={write} />
+            <FindingText ref={words} kind={kind} text={text} first={handedText(id)} onWrite={write} />
           </>
         )}
 

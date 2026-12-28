@@ -18,13 +18,15 @@ const H = 850;
 const mark = question('1', '一致', [4]);
 
 describe('置き場所', () => {
-  it('得点欄の真ん中に置く。減点の設問は「正しい」の ○ だけ', () => {
+  it('得点欄に重ねる。欄より広いボタンは左の端をそろえ、手前の答案の字を隠さない。減点の設問は「正しい」の ○ だけ', () => {
     const [p, ...rest] = placeControls([mark, question('2', '減点', [])], [
       field('1', 'answer', [0.1, 0.1, 0.8, 0.2]), field('1', 'score', [0.85, 0.15, 0.92, 0.19]), field('2', 'score', [0.85, 0.3, 0.92, 0.34]),
     ], W, H);
     expect(rest.map((x) => x.kind)).toEqual(['right']);
     expect(p.kind).toBe('marks');
-    expect(p.left + CONTROL_SIZE.marks.width / 2).toBeCloseTo(0.885 * W);
+    expect(p.left).toBeCloseTo(0.85 * W);
+    const [wide] = placeControls([mark], [field('1', 'score', [0.6, 0.15, 0.9, 0.19])], W, H);
+    expect(wide.left + CONTROL_SIZE.marks.width / 2).toBeCloseTo(0.75 * W);
     expect(p.top + CONTROL_SIZE.marks.height / 2).toBeCloseTo(0.17 * H);
   });
   it('得点欄がなければ、1つ目の解答欄の右。隣の欄に掛かるなら、欄の中の右の端', () => {

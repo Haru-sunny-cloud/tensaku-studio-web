@@ -59,16 +59,23 @@ def _parse(question_id: str) -> tuple[str | None, str | None]:
 def key_places(pdf: str | Path, question_ids: list[str]) -> dict[str, KeyPlace]:
     rubric: dict[tuple[str | None, str], tuple[int, float]] = {}
     answers: dict[tuple[str | None, str | None], tuple[int, float]] = {}
+    basis: dict[tuple[str | None, str | None], tuple[int, float]] = {}
     main = heading = entry = None
+    judging = False         # 「【採点基準】」の節に入った
     listing = False         # 「【解答】」から「【解説】」まで
     for page, y, x, text in _lines(pdf):
         if x < MAIN_LEFT and (m := _MAIN.match(text)):
             main, heading, entry, listing = m.group(1), (page, y), None, False
+        if judging and heading and text.startswith("配点:"):
+            basis.setdefault((main, None), heading)
         if m := _SUB.match(text):
             entry = ((main, m.group(1) or m.group(2)), (page, y))
+            if judging:
+                basis.setdefault(*entry)
         elif entry and _MODEL.search(text):         # 正解の文まで載っている採点基準だけを使う
             rubric.setdefault(*entry)
         if text.startswith("【"):
+            judging = judging or "採点基準】" in text
             listing = text.startswith("【解答")
             if listing:
                 answers.setdefault((main, None), heading or (page, y))
@@ -76,7 +83,7 @@ def key_places(pdf: str | Path, question_ids: list[str]) -> dict[str, KeyPlace]:
             top = answers[(main, None)]
             near = top[0] == page and y - top[1] < SEEN_TOGETHER      # 大問の頭から見えるなら、動かさない
             answers.setdefault((main, m.group(1) or m.group(2)), top if near else (page, y))
-    plain = not any(m for m, _ in (*rubric, *answers))      # 大問の番号がない（問1・問2…だけの）解答解説
+    plain = not any(m for m, _ in (*rubric, *answers, *basis))      # 大問の番号がない（問1・問2…だけの）解答解説
     out = {}
     for q in question_ids:
         main, sub = _parse(q)
@@ -84,5 +91,6 @@ def key_places(pdf: str | Path, question_ids: list[str]) -> dict[str, KeyPlace]:
             main, sub = None, sub or main
         at = (rubric.get((main, sub)) if sub else None) or answers.get((main, sub)) or answers.get((main, None))
         if at:
-            out[q] = KeyPlace(page=at[0], y=round(at[1], 4))
+            why = basis.get((main, sub)) or basis.get((main, None))
+            out[q] = KeyPlace(page=at[0], y=round(at[1], 4), basis=KeyPlace(page=why[0], y=round(why[1], 4)) if why else None)
     return out

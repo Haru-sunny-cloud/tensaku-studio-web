@@ -3,6 +3,7 @@
  * 欄は data-focus="名前" で目印を付け、ここで確認（Check）から名前を決める。
  */
 import { keyOf, useStudio } from '../store/studioStore';
+import { holdOn } from './inOrder';
 import { blankTexts } from './missingText';
 import { joinOverall } from './overallText';
 import type { Check, FocusKey } from '../types/contract';
@@ -98,15 +99,18 @@ export function namedMissing(check: Check): Check {
 export function focusField(name: string | null) {
   if (!name) return;
   let tries = 0;
+  const release = holdOn();      // 移る間に打った字は、その欄に入れる
   const attempt = () => {
     const el = document.querySelector<HTMLElement>(`[data-focus="${CSS.escape(name)}"]`);
     if (!el) {
       if (++tries < 40) window.setTimeout(attempt, 50);
+      else release();
       return;
     }
     for (let d = el.closest('details'); d; d = d.parentElement?.closest('details') ?? null) d.open = true;
     el.focus({ preventScroll: true });
     el.scrollIntoView({ block: 'nearest' });
+    release();
   };
   // 閉じるダイアログが元の場所へフォーカスを戻すので、その後にする
   window.setTimeout(attempt, 60);

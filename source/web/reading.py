@@ -53,7 +53,9 @@ async def _read(images: dict[str, np.ndarray]) -> None:
     async def one(key: str, image: np.ndarray) -> None:
         width, share, x = _prepare(image)
         out = await _ask(width, x)
-        results[key] = _decode(list(out[0]), list(out[1]), share) if out else EMPTY
+        if not out:         # 係が答えられなかった。空と決めつけずに、次に要る時にまた頼む
+            return
+        results[key] = _decode(list(out[0]), list(out[1]), share)
         while len(results) > RESULT_CACHE:
             results.popitem(last=False)
         for tell in progress:
@@ -73,7 +75,10 @@ async def settle(work):
             done, error = None, e
         if not wanted or not left:
             break
-        await _read(dict(wanted))
+        asked = dict(wanted)
+        await _read(asked)
+        if not any(key in results for key in asked):        # 係が動いていない。字なしのまま進める
+            break
     if error is not None:
         raise error
     return done

@@ -14,6 +14,7 @@
  *
  * ページの要素には data-page（1 から）を必ず付ける。1ページずつ出す画面では、いまのページの1つだけでよい。
  */
+import { spaceWaits, takesText } from './shortcuts';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { flushSync } from 'react-dom';
 import { keyOf, useStudio, type PdfView, type PdfViewKey } from '../store/studioStore';
@@ -133,9 +134,11 @@ function onKeyDown(e: KeyboardEvent) {
   }
   const focus = document.activeElement;
   if (e.metaKey || e.ctrlKey || typing(focus)) return;
+  if (e.key.length === 1 && e.code !== 'Space' && takesText()) return;      // 書いている指摘の文に入る
   if (e.key === '[' || e.key === '「') { take(); c.turn(-1); }
   else if (e.key === ']' || e.key === '」') { take(); c.turn(1); }
   else if (e.code === 'Space') {
+    if (spaceWaits()) return;
     // ボタンにキーで居る時は、ボタンに渡す。マウスで押した後に残っているだけなら、紙をつかむほうを優先する
     const button = focus?.closest('button, a, summary, [role="button"], [role="slider"], [role="separator"]');
     if (button && (!hovered || tabbed)) return;

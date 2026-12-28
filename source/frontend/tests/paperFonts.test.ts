@@ -33,3 +33,19 @@ it('CSS からは読まない（リンク版で失敗が残る）', () => {
 it('字を幅に収める時は、字の形ごと縮める（代わりの書体でも重ならない）', () => {
   expect(readFileSync('src/components/canvas/InkLayer.tsx', 'utf8')).toContain('lengthAdjust="spacingAndGlyphs"');
 });
+
+/** 返却PDFは字詰めをしない。画面だけ詰めると、同じ幅に収めるために行の途中がずれる */
+it('紙の赤い字は、画面だけの字詰めをしない', async () => {
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync('src/index.css', 'utf8');
+  expect(css).toMatch(/\.paper-ink text, \.paper-text, \.t3-sheet-overall \{ font-kerning: none;/);
+  expect(css).toMatch(/\.paper-ink \{ rotate: \.001deg; \}/);
+});
+
+/** 書いている間の講評を、返却PDFと同じ所で折り返す */
+it('講評の枠を広げる量は、組む側と同じ', async () => {
+  const { WIDER } = await import('../src/components/canvas/SheetFields');
+  const py = readFileSync('../backend/app/engine_adapter.py', 'utf8');
+  const [left, top, right] = /"overall": \(([^)]*)\)/.exec(py)![1].split(',').map(Number);
+  expect([left, top, right]).toEqual([-WIDER.left, -WIDER.top, WIDER.right]);
+});

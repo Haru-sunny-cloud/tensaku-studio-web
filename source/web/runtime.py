@@ -163,7 +163,11 @@ class Builds:
     async def _go(self, work, args) -> None:
         async with self.lock:
             if work.__name__ == "_run_build":
-                pid, _, _, project, answer, settings, cancel = args
+                pid, slot, build, project, answer, settings, cancel = args
+                if cancel.is_set():         # 待っている間に、新しい依頼へ替わった
+                    return work(*args)
+                # 組んでいる間も「待っている」のままだと、次の依頼が来るたびに取り下げられ、書き続ける間は紙が新しくならない
+                self.jobs._record(pid, slot, build.model_copy(update={"status": "running"}))
                 await self._make(pid, project, answer, settings, cancel)
             else:
                 entry, request, settings = args
@@ -244,8 +248,9 @@ READS = re.compile(r"/(read-sheet|check-pdf|snap|snap/adjust|snap/letters|readin
 def start(ask, read, sheet) -> None:
     """画面の係の側。いつものサーバーを、通信なしで使える形で始める。"""
     global app, _sheet
-    from app import main
+    from app import jobs, main
     import reading
+    jobs.LET_FINISH_AFTER = -1.0        # 係は途中で止められない。組み始めた物は、いつも紙に出す
     _sheet = sheet
     reading.install(read)
     app = main.app

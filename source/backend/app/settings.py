@@ -1,6 +1,7 @@
 """置き場所と `data/settings.json`（添削者の姓・返却の形・OCR）。"""
 from __future__ import annotations
 
+import errno
 import os
 import threading
 import uuid
@@ -29,6 +30,14 @@ def private_dir(path: Path) -> Path:
 
 def atomic_write(path: Path, data: bytes) -> None:
     """同じフォルダの一時ファイル（600）に書き、fsync してから差し替える。"""
+    try:
+        _atomic_write(path, data)
+    except OSError as e:
+        fix = "パソコンの空き容量を作ってください。" if e.errno in (errno.ENOSPC, errno.EDQUOT) else "保存先のフォルダに書き込めるか確かめてください。"
+        raise StudioError("STORAGE_FAILED", "パソコンに保存できません。", fix, status=507) from e
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
     private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

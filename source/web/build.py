@@ -82,6 +82,8 @@ def main() -> None:
             z.writestr(zipfile.ZipInfo(name), data, zipfile.ZIP_DEFLATED)
     for name in ("worker.js", "ocr.js", "sw.js", "model/rec.onnx"):
         shutil.copy(ROOT / "web" / name, OUT / Path(name).name)
+    # 書体の条件の文は、配る写しごとに付ける決まり
+    shutil.copy(ROOT / "frontend" / "LICENSES_FONTS.txt", OUT)
     (OUT / ".nojekyll").touch()
     print(version, f"{sum(p.stat().st_size for p in OUT.rglob('*') if p.is_file()) / 1e6:.1f}MB", "道具:", " ".join(sorted(needed())))
 

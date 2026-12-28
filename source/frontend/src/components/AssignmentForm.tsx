@@ -252,9 +252,11 @@ function QuestionLine({ q, reading, late, previous, initialOpen, onChange, onMet
   );
 }
 
-export function AssignmentForm({ draft, onChange, files, reading, missed, place, joined }: {
+export function AssignmentForm({ draft, onChange, files, reading, missed, guessed, place, joined }: {
   /** 用紙を読んでいる間だけ渡す。これから埋まる所と、待ちを見せ始めてよいか */
   reading?: OpenParts & { late: boolean };
+  /** 採点のしかたを、用紙の配点から仮に入れてある */
+  guessed?: boolean;
   /** 答案から設問を読み取れず、まだ何も入れていない */
   missed?: boolean;
   draft: AssignmentDraft; onChange: (next: AssignmentDraft) => void;
@@ -317,6 +319,9 @@ export function AssignmentForm({ draft, onChange, files, reading, missed, place,
       {!joined && <>
 
       <SectionTitle className="is-split"><span>設問</span><span role="status" className="t3-muted t3-num">{reading?.questions ? late && '読み取り中' : missed && !total ? '読み取れませんでした。手で入れてください' : `合計 ${total}点`}</span></SectionTitle>
+      {questions.length > 1 && (
+        <p className="t3-small is-lines t3-muted mb-2 px-4">{guessed ? '採点のしかたは、配点から仮に入れています。解答解説と違う所だけ直してください。直すと、同じ大問の続きにも入ります。' : '番号と採点のしかたは、同じ大問の続きにも入ります。違う所だけ直してください。'}</p>
+      )}
       <Box ref={list}>
         {questions.map((q, i) => (
           <QuestionLine key={q.key} q={q} reading={!!reading?.questions} late={late}
@@ -351,9 +356,6 @@ export function AssignmentForm({ draft, onChange, files, reading, missed, place,
           </label>
         </BoxRow>
       </Box>
-      {questions.length > 1 && (
-        <p className="t3-small is-lines t3-muted mt-2 px-4">番号と採点のしかたは、同じ大問の続きにも入ります。違う所だけ直してください。</p>
-      )}
       </>}
     </>
   );

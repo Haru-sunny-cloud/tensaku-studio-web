@@ -110,7 +110,7 @@
 .t3-sheet-field.is-empty { border: 1px dashed var(--paper-gray); }
 .t3-sheet-field:focus-visible { outline: 2px solid var(--t3-blue); outline-offset: 1px; }
 .t3-sheet-overall {
-  position: absolute; color: var(--paper-red); font-family: "Tensaku Inter", "Tensaku Zen Maru", "Hiragino Maru Gothic ProN", sans-serif;
+  position: absolute; color: var(--paper-red); font-family: "Tensaku Inter", "Tensaku Zen Maru", "Tensaku Noto", "Hiragino Maru Gothic ProN", sans-serif;
   text-align: left; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .t3-sheet-hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--paper-muted); font-size: 12px; }

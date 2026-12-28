@@ -145,14 +145,14 @@ class LayoutJobs:
                 return              # 次に起動したとき `recover()` が印を外す
             self._publish(project_id, job := job.model_copy(update={"status": "running"}))
             try:
-                self._finish(project_id, job.answer_id, work(*self._store.get_answer(project_id, job.answer_id)))
+                self._finish(project_id, job.answer_id, work(*self._store.get_answer(project_id, job.answer_id)), wait=True)
             except StudioError as e:
                 error = e
             except Exception as e:
                 log_failure(job.kind, e)
                 error = crashed("DETECT_FAILED", "枠を見つけられませんでした。")
             if error is not None:
-                self._finish(project_id, job.answer_id, change)
+                self._finish(project_id, job.answer_id, change, wait=True)
         except StudioError as e:    # 仕事の間に案件か答案が消された
             error = e
         except Exception as e:
@@ -188,10 +188,17 @@ class LayoutJobs:
         except Exception as e:
             log_failure("carry", e)
 
-    def _finish(self, project_id: str, answer_id: str, change: Callable[[Project, Answer], None]) -> None:
-        with self._store.lock(project_id):
-            _, answer = self._store.get_answer(project_id, answer_id)
-            answer = self._store.update_answer(project_id, answer_id, answer.revision, change, history=False, by_system=True)
+    def _finish(self, project_id: str, answer_id: str, change: Callable[[Project, Answer], None], *, wait: bool = False) -> None:
+        """結果を答案へ入れる。`wait` は、書けない間（空き容量がないなど）待つ。やめると `detecting` のまま残り、編集できなくなる。"""
+        while True:
+            try:
+                with self._store.lock(project_id):
+                    _, answer = self._store.get_answer(project_id, answer_id)
+                    answer = self._store.update_answer(project_id, answer_id, answer.revision, change, history=False, by_system=True)
+                break
+            except StudioError as e:
+                if not wait or e.code != "STORAGE_FAILED" or self._closing.wait(3):
+                    raise
         self._hub.publish(project_id, AnswerUpdatedEvent(type="answer.updated", answer_id=answer_id, revision=answer.revision))
 
     def _publish(self, project_id: str, job: Job) -> None:

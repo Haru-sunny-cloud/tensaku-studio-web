@@ -49,7 +49,23 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
+/** 保存した物を変えない要求（読み取り・語合わせ・組版）。途中で閉じても、何も失わない */
+const KEEPS = /\/(read-sheet|check-pdf|answer-key-drafts|snap|adjust|letters|measure|builds|exports)(\?|$)/;
+let writing = 0;
+/** 返事を待っている、保存した物を変える要求の数 */
+export const writingCount = () => writing;
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  if ((options.method ?? 'GET') === 'GET' || KEEPS.test(path)) return send<T>(path, options);
+  writing++;
+  try {
+    return await send<T>(path, options);
+  } finally {
+    writing--;
+  }
+}
+
+async function send<T>(path: string, options: RequestOptions): Promise<T> {
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = {};
   if (method !== 'GET') headers['X-Tensaku-Client'] = 'studio';
@@ -134,11 +150,11 @@ export const api = {
   /** 用紙の読み取りの進み。数えられない時は null */
   readSheetProgress: (ticket: string) => request<{ done: number | null; total: number | null }>(`/read-sheet/progress?ticket=${encodeURIComponent(ticket)}`),
 
-  /** 受け取れる PDF か。だめなら、理由を投げる */
+  /** 受け取れる PDF か。だめなら、理由を投げる。受け取れるなら、答案か解答解説か */
   checkPdf: (file: File, answerSheet: boolean) => {
     const form = new FormData();
     form.append('file', file);
-    return request<void>(`/check-pdf?answer_sheet=${answerSheet}`, { method: 'POST', form });
+    return request<{ kind: 'answer' | 'scan' | 'answer_key' | 'unsure' }>(`/check-pdf?answer_sheet=${answerSheet}`, { method: 'POST', form });
   },
 
   /** 課題を作っている間だけ、解答解説を横に出すために預ける。案件には入らない */
@@ -222,7 +238,7 @@ export const api = {
   getScore: (pid: string, aid: string) => request<Score>(`${answer(pid, aid)}/score`),
 
   answerKeyPlaces: (pid: string, asid: string) =>
-    request<Record<string, { page: number; y: number }>>(`${project(pid)}/assignments/${enc(asid)}/answer-key-places`),
+    request<Record<string, { page: number; y: number; basis: { page: number; y: number } | null }>>(`${project(pid)}/assignments/${enc(asid)}/answer-key-places`),
 
   // ---- 本組版・書き出し ----
   requestBuild: (pid: string, aid: string) => request<Build>(`${answer(pid, aid)}/builds`, { method: 'POST' }),
@@ -251,17 +267,21 @@ export const urls = {
 
 /**
  * 本組版の依頼を間引く。最後の保存から delay ミリ秒だけ待って1回送る。
- * 同じ鍵で呼び直すと前の予約は取り消す。
+ * 同じ鍵で呼び直すと前の予約は取り消す。書き続けて予約が延び続けても、初めの予約から limit ミリ秒で送る。
  */
-export function createBuildRequester(delay = 1500) {
+export function createBuildRequester(delay = 1500, limit = 2500) {
   const timers = new Map<string, number>();
+  const since = new Map<string, number>();
   return {
     schedule(key: string, run: () => void, wait = delay) {
       this.cancel(key);
+      const first = since.get(key) ?? Date.now();
+      since.set(key, first);
       timers.set(key, window.setTimeout(() => {
         timers.delete(key);
+        since.delete(key);
         run();
-      }, wait));
+      }, Math.min(wait, Math.max(0, first + limit - Date.now()))));
     },
     cancel(key: string) {
       const t = timers.get(key);

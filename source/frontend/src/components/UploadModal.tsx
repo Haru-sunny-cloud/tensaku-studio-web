@@ -2,10 +2,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useStudio } from '../store/studioStore';
+import { useLate } from '../lib/late';
 import { emptyDraft, problemOf, toAssignmentInput } from '../lib/assignmentDraft';
 import { AssignmentForm } from './AssignmentForm';
-import { AnswerKeyRow, FileRow, PdfSlot, looksLikeAnswerKey, pickPdfs } from './common/PdfSlot';
+import { AnswerKeyRow, FileRow, PdfSlot, pickPdfs } from './common/PdfSlot';
+import { useReceivedPdfs } from '../lib/receivedPdfs';
 import { isHoldingInput } from '../lib/holdingInput';
+import { useAskOnLeave } from '../lib/leaving';
 import { Box, BoxRow, Button, Dialog, Notice, Segmented, Select } from '../ui';
 
 const TABS = [
@@ -58,39 +61,36 @@ export function UploadModal() {
   const setModal = useStudio((s) => s.setModal);
   const actions = useStudio.getState();
   const [tab, setTab] = useState<'add' | 'new' | 'assignment'>(project?.assignments.length ? 'add' : 'new');
-  const [files, setFiles] = useState<File[]>([]);
-  const [answerKey, setAnswerKey] = useState<File | null>(null);
+  const received = useReceivedPdfs((kept) => setFileError(`解答解説は1つだけ受け取りました（${kept.name}）。`));
+  const { answers: files, answerKey } = received;
+  const sorting = useLate(received.sorting);
   const [draft, setDraft] = useState(emptyDraft);
+  const [blank] = useState(draft);
   const [assignmentId, setAssignmentId] = useState(project?.assignments[0]?.id ?? '');
   const [fileError, setFileError] = useState('');
   const close = () => setModal(null);
+  const written = draft !== blank;
+  useAskOnLeave(written);
   const chosen = tab === 'add' ? project?.assignments.find((a) => a.id === assignmentId) : undefined;
 
   const addFiles = (list: FileList) => {
     const { pdfs, rejected } = pickPdfs(list);
     setFileError(rejected ? 'PDF（50MB まで）だけを選べます。' : '');
-    setFiles((old) => [...old, ...pdfs.filter((f) => !old.some((o) => o.name === f.name && o.size === f.size))]);
+    received.add(pdfs);
   };
   const addKey = (list: FileList) => {
     const { pdfs } = pickPdfs(list);
     setFileError(pdfs.length ? '' : 'PDF（50MB まで）だけを選べます。');
-    if (pdfs.length) setAnswerKey(pdfs[0]);
+    received.add(pdfs.slice(0, 1), 'key');
   };
-  const over = useFileDrop((list) => {
-    const all = Array.from(list);
-    const keys = new DataTransfer();
-    const answers = new DataTransfer();
-    for (const f of all) (looksLikeAnswerKey(f.name) ? keys : answers).items.add(f);
-    if (keys.files.length) addKey(keys.files);
-    if (answers.files.length) addFiles(answers.files);
-  });
+  const over = useFileDrop(addFiles);
 
   const problem =
     tab === 'add' ? (!assignmentId ? 'この講座には課題がありません。「課題を足す」を選んでください。' : !files.length && !answerKey ? 'PDF を選んでください。' : null)
     : problemOf(draft);
 
   const submit = async () => {
-    if (problem || busy) return;
+    if (problem || busy || received.sorting) return;
     let ok = false;
     if (tab === 'add') {
       ok = files.length ? await actions.addAnswers(assignmentId, files, answerKey) : await actions.uploadAnswerKey(assignmentId, answerKey!);
@@ -107,24 +107,26 @@ export function UploadModal() {
     <>
       {files.map((f, i) => (
         <FileRow key={`${f.name}-${i}`} name={f.name} note={`答案・${(f.size / 1024 / 1024).toFixed(1)}MB`}
-          waiting={!!busy} disabled={!!busy} onRemove={() => setFiles(files.filter((_, j) => j !== i))} />
+          waiting={!!busy} disabled={!!busy} unsure={received.isUnsure(f)}
+          onTurn={() => received.turn(f)} onRemove={() => received.remove([f])} />
       ))}
-      <AnswerKeyRow file={answerKey} waiting={!!busy} disabled={!!busy} onFiles={addKey} onRemove={() => setAnswerKey(null)}
+      <AnswerKeyRow file={answerKey} waiting={!!busy} disabled={!!busy} onFiles={addKey}
+        unsure={!!answerKey && received.isUnsure(answerKey)} onTurn={() => answerKey && received.turn(answerKey)} onRemove={() => answerKey && received.remove([answerKey])}
         hint={chosen?.answer_key_pdf ? '登録済み（置くと差し替えます）' : undefined} />
     </>
   );
 
   return (
-    <Dialog title={TABS.find((t) => t.value === tab)!.label} onClose={close} canClose={() => !isHoldingInput()}
+    <Dialog title={TABS.find((t) => t.value === tab)!.label} onClose={close} canClose={() => !isHoldingInput() && !written}
       footer={<>
         <span role="status" className="t3-small is-lines t3-muted min-w-0 flex-1">{problem ?? ''}</span>
         <Button variant="ghost" onClick={close}>やめる</Button>
-        <Button disabled={!!problem || !!busy} onClick={() => void submit()}>
+        <Button disabled={!!problem || !!busy || received.sorting} onClick={() => void submit()}>
           {busy ? <><Loader2 aria-hidden className="animate-spin" />{busy}</> : tab === 'add' ? '足す' : tab === 'new' ? '添削を始める' : '足す'}
         </Button>
       </>}>
       {project && <Segmented tabs label="取り込み方" className="mb-4" options={TABS} value={tab} onChange={setTab} />}
-      <PdfSlot label="答案 PDF をここに置く" hint="1ファイルが1人分（A4 縦・40ページ・50MB まで）。押して選ぶこともできます" multiple
+      <PdfSlot label={sorting ? '取り込み中…' : '答案 PDF をここに置く'} hint="1ファイルが1人分（A4 縦・40ページ・50MB まで）。押して選ぶこともできます" multiple
         autoFocus={tab === 'add'} over={over} className="is-short" onFiles={addFiles} />
       {fileError && <Notice className="mt-2">{fileError}</Notice>}
       {tab !== 'add' && !files.length && <p className="t3-small t3-muted mt-2">PDF は後から足すこともできます。</p>}

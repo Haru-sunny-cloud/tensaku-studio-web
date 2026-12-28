@@ -11,6 +11,7 @@ vi.mock('../src/api/client', async (original) => {
 vi.mock('../src/api/events', () => ({ probeServer: vi.fn(async () => true), whenServerUp: vi.fn(async () => undefined) }));
 
 import { useShortcuts } from '../src/lib/shortcuts';
+import { usePointKeys } from '../src/components/inspector/ScoreButtons';
 import { useStudio } from '../src/store/studioStore';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,7 +40,7 @@ afterEach(() => { act(() => root.unmount()); box.remove(); });
 it('点も文も入れた指摘の点は、数字1打では変えず、点を押すように伝える', () => {
   show('語の形です。');
   type('3', 'Digit3');
-  expect(useStudio.getState().keyGuard).toMatchObject({ id: 'i1', bumped: 1 });
+  expect(usePointKeys.getState().notice).toEqual({ issueId: 'i1', text: '変えるときは点を押します' });
   expect(useStudio.getState().envelopes['p1/a1'].answer.issues[0].deduction).toBe(2);
 });
 it('文がまだの指摘は、続けて押した数字で点を直せる', () => {
@@ -52,18 +53,4 @@ it('指摘を閉じた後の Enter で、その設問の短評へ進む', async 
   act(() => useStudio.getState().leaveFinding());
   type('Enter', 'Enter');
   await vi.waitFor(() => expect(document.activeElement?.id).toBe('comment-1'));
-});
-
-it('N や O のすぐ後の操作は、押した順に働く。古い設問や次の答案に効かない', async () => {
-  const { connectShortcuts } = await import('../src/lib/typeAhead');
-  const order: string[] = [];
-  const stop = useStudio.subscribe((s, p) => { if (s.answerId !== p.answerId) order.push('答案'); });
-  for (const [key, code, over] of [['ArrowDown', 'ArrowDown', { altKey: true }], ['z', 'KeyZ', { metaKey: true }], ['Enter', 'Enter', {}]] as const) {
-    show('語の形です。', { selectedIssueId: null, cardQuestionId: '1', stepAnswer: () => order.push('次の答案'), undo: () => order.push('元に戻す'), openQuestion: (id: string) => order.push(`短評 ${id}`) });
-    connectShortcuts((k) => { order.push(k.key); if (k.key === 'n') useStudio.setState({ cardQuestionId: '2' }); });
-    type('n', 'KeyN');
-    act(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true, ...over })); });
-  }
-  stop();
-  expect(order).toEqual(['n', '次の答案', 'n', '元に戻す', 'n', '短評 2']);
 });

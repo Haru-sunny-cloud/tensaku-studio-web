@@ -15,7 +15,8 @@ import type {
 import { composeOnAnswer } from '../lib/onAnswer';
 import { assignmentOf, answerLabel, deductionLimit, markOf, uuid } from '../lib/labels';
 import type { Ink } from '../lib/ink';
-import { loadUnsaved, saveUnsaved } from './unsaved';
+import { isOutdated, loadUnsaved, saveUnsaved } from './unsaved';
+import { joinFinding } from '../lib/findingText';
 import { boxAround, nearestQuestion } from '../lib/outsideField';
 import { between } from '../lib/panels';
 import { findingLoss, judgedLoss, type JudgementDraft } from '../lib/paperScore';
@@ -24,6 +25,7 @@ import { newNumbers, renumberDraft, renumberInk, type NewNumbers } from '../lib/
 import { loadPlace, watchPlace, type Place } from './lastPlace';
 import { answerToResume, questionToResume, rememberSeen, renumberSeen, seenPage } from './resume';
 import { dropOldCorrect, loadOldCorrect } from './correct';
+import { holdOn, holdWhile, letGo } from '../lib/inOrder';
 import { JUMP_TO_QUESTION, changedPlace } from '../lib/changedPlace';
 
 export type CanvasMode = 'annotate' | 'adjust';
@@ -192,6 +194,8 @@ export interface KeyGuard {
   bumped: number;
   /** なぞって開いたときの「もう1つ追加」 */
   another: (() => void) | null;
+  /** J・K で開いた。1つずつ直していく操作なので、数字キーは止めない */
+  stepped?: boolean;
 }
 
 export const emptyText = (): IssueText => ({
@@ -268,6 +272,8 @@ interface State {
   transcriptDrafts: Record<string, (string | null)[]>;
 
   saveState: SaveState;
+  /** 保存先が書き込みを断っている（full は空きがない）。stopped は、リンク版の作業役が止まった。ふだんは null */
+  storage: 'full' | 'failed' | 'stopped' | null;
   inflight: number;
   connection: Connection;
   /** つなぎ直した回数。通知（SSE）の張り直しに使う */
@@ -366,8 +372,8 @@ interface Actions {
   setServerUp(up: boolean): void;
 
   loadUnits(page: number, force?: boolean): Promise<void>;
-  /** なぞった・押した範囲を語に合わせる。1語だけなら、そこにある指摘を開く。2語以上は、重なっていても新しい指摘 */
-  snapSelection(args: { page: number; rect: Box; start: Point; end: Point; unit: 'auto' | 'char' }): Promise<void>;
+  /** なぞった・押した範囲を語に合わせる。1語だけなら、そこにある指摘を開く。2語以上は、重なっていても新しい指摘。another なら、1語でも新しい指摘 */
+  snapSelection(args: { page: number; rect: Box; start: Point; end: Point; unit: 'auto' | 'char'; another?: boolean }): Promise<void>;
   startWholeField(fieldId: string): void;
   cycleAlternative(): void;
   chooseAlternative(index: number): void;
@@ -378,7 +384,7 @@ interface Actions {
   /** 別紙に文で刷る答案の、下線の範囲を字で決める。紙の答案の下線は動かない */
   /** 打った文の中の範囲へ、指摘の下線を動かす。保存できなければ false */
   underlineText(issueId: string, fieldId: string, spans: LetterSpan[]): Promise<boolean>;
-  selectIssue(id: string | null, jump?: boolean, guard?: boolean): void;
+  selectIssue(id: string | null, jump?: boolean): void;
   bumpKeyGuard(): void;
   unlockKeys(): void;
   stepIssue(delta: number): void;
@@ -449,7 +455,13 @@ export const keyOf = (pid: string, aid: string) => `${pid}/${aid}`;
 
 /** 閉じても残すだけの中身（文か点）があるか */
 export const hasContent = (p: PendingIssue) =>
-  p.saving || (!!p.chosen && p.deduction !== null) || p.kind !== '通常' || p.target.text_source === 'manual' || !same(p.text, emptyText());
+  p.saving || (!!p.chosen && p.deduction !== null) || p.kind !== '通常' || p.target.text_source === 'manual' || !!joinFinding(p.kind, p.text).trim();
+
+/** 点が決まって、まだ届いていない指摘も、ある物として足した答案。押した順どおりに、次の点を決めるため */
+export const withWaiting = (answer: Answer, drafts: PendingIssue[] | undefined): Answer => {
+  const waiting = (drafts ?? []).filter((d) => d.chosen && d.deduction !== null && !answer.issues.some((i) => i.id === d.id));
+  return waiting.length ? { ...answer, issues: [...answer.issues, ...waiting as unknown as Issue[]] } : answer;
+};
 
 type Drafts = Record<string, PendingIssue[]>;
 const withoutDraft = (map: Drafts, key: string, id: string): Drafts => {
@@ -482,6 +494,10 @@ let openSeq = 0;
 let snapSeq = 0;
 let connectionSeq = 0;
 let restoredTimer: number | undefined;
+/** サーバーの保存先（パソコンのディスク）が断っている間 true。書けたら、帯をしまう */
+let diskFull = false;
+/** サーバーの失敗で届かなかった要求 → 答案。「もう一度」で、した順に送り直す。同じ答案の後の操作が届いたら、古い方は送らない */
+const unsent = new Map<() => void, string>();
 /** ○ を付けた・外した、最後の要求 */
 const correctSent = new Map<string, object>();
 /** いま送っている新しい指摘（二重に送らない。書き出しの前などは、終わるまで待つ） */
@@ -492,6 +508,8 @@ const draftUndo = new Map<string, DraftStep[]>();
 const draftRedo = new Map<string, DraftStep[]>();
 const pushStep = (map: Map<string, DraftStep[]>, key: string, step: DraftStep) => map.set(key, [...(map.get(key) ?? []), step]);
 const dropStep = (map: Map<string, DraftStep[]>, key: string, step: DraftStep) => map.set(key, (map.get(key) ?? []).filter((x) => x !== step));
+/** いま消している、使わなかった枠 */
+let discarding: Promise<unknown> | null = null;
 /** 書いてから消した指摘（「元に戻す」で戻れるので、足した枠は消さない） */
 const keptFields = new Set<string>();
 
@@ -560,13 +578,21 @@ export const useStudio = create<Studio>()((set, get) => {
 
   const beginSave = () => {
     window.clearTimeout(savedTimer);
-    set((s) => ({ inflight: s.inflight + 1, saveState: 'saving' }));
+    set((s) => ({ inflight: s.inflight + 1, saveState: s.saveState === 'error' ? 'error' : 'saving' }));
   };
 
   const endSave = (ok: boolean) => {
+    if (ok && diskFull) {
+      diskFull = false;
+      set({ storage: null });
+    }
     set((s) => {
       const inflight = Math.max(0, s.inflight - 1);
-      return { inflight, saveState: !ok ? 'error' : inflight > 0 ? 'saving' : 'saved' };
+      if (!ok) return { inflight, saveState: 'error' };
+      // 前に失敗した文がまだ残っていれば、後の1つが保存できても「保存できた」とは言わない
+      const left = s.saveState === 'error' && (unsent.size > 0
+        || [s.issueDrafts, s.commentDrafts, s.overallDrafts, s.answerDrafts, s.transcriptDrafts].some((d) => Object.keys(d).length > 0));
+      return { inflight, saveState: left ? 'error' : inflight > 0 ? 'saving' : 'saved' };
     });
   };
 
@@ -595,10 +621,21 @@ export const useStudio = create<Studio>()((set, get) => {
           const env = get().envelopes[key] ?? (await fetchAnswer(pid, aid));
           const result = await op(env.answer.revision);
           if (result) applyEnvelope(pid, result);
+          for (const [resend, of] of unsent) if (of === key) unsent.delete(resend);
           endSave(true);
           return true;
         } catch (e) {
           const err = toApiRequestError(e);
+          if (err.error.code === 'STORAGE_FAILED') {
+            // 書ける所ができるまで、順番のまま待ってやり直す。その間は帯で言う
+            diskFull = true;
+            lostReply = true;
+            set({ storage: err.error.fix.includes('空き') ? 'full' : 'failed' });
+            letGo();       // 書けるまで返事は来ない。待たせた操作を捨てずに進める
+            await sleep(3000);
+            attempt = -1;
+            continue;
+          }
           if (err.isNetwork) {
             lostReply = true;
             if (!(await probeServer())) {
@@ -616,7 +653,8 @@ export const useStudio = create<Studio>()((set, get) => {
             if (await fetchAnswer(pid, aid).then(() => true, () => false)) continue;
           }
           endSave(false);
-          const retry = { label: 'もう一度保存', run: again ?? (() => void enqueue(pid, aid, op, repeatable)) };
+          const resend = () => { unsent.delete(resend); (again ?? (() => void enqueue(pid, aid, op, repeatable)))(); };
+          const retry = { label: 'もう一度保存', run: resend };
           if (err.isRevisionConflict) {
             await fetchAnswer(pid, aid).catch(() => undefined);
             get().toast({
@@ -626,6 +664,9 @@ export const useStudio = create<Studio>()((set, get) => {
               action: retry,
             });
           } else if (err.isNetwork) {
+            get().toast({ tone: 'stop', message: err.error.message, detail: err.error.fix, action: retry });
+          } else if (err.status >= 500) {
+            if (repeatable) unsent.set(resend, key);
             get().toast({ tone: 'stop', message: err.error.message, detail: err.error.fix, action: retry });
           } else {
             get().fail(err);
@@ -822,7 +863,7 @@ export const useStudio = create<Studio>()((set, get) => {
       set((st) => ({
         unsavedDrafts: withoutDraft(st.unsavedDrafts, key, id),
         ...(st.pending?.id === id
-          ? { pending: null, ...(onServer() ? { selectedIssueId: id, keyGuard: null } : {}) }
+          ? { pending: null, ...(onServer() ? { selectedIssueId: id } : {}) }
           : {}),
       }));
     }));
@@ -918,12 +959,14 @@ export const useStudio = create<Studio>()((set, get) => {
       return null;
     }
     const question = c.assignment?.questions.find((q) => q.id === questionId);
-    const used = new Set(c.answer.issues.map((i) => i.item_id));
+    // まだ届いていない指摘も、紙にある物として数える
+    const answer = withWaiting(c.answer, get().unsavedDrafts[c.key]);
+    const used = new Set(answer.issues.map((i) => i.item_id));
     const free = question?.items.filter((i) => !used.has(i.id)) ?? [];
     // まだ点のない項目。得点欄や右の欄で、先に点だけ付けた項目は除く
     const open = free.filter((i) => !(get().judgementDrafts[`${c.key}/${i.id}`] ?? c.answer.judgements.find((j) => j.item_id === i.id))?.result);
     // 先に × を付けてある項目が1つだけなら、その説明を書くつもりとみなす
-    const wrong = question?.method === '減点' ? [] : free.filter((i) => lossOf(c.key, question, c.answer, i.id) !== null);
+    const wrong = question?.method === '減点' ? [] : free.filter((i) => lossOf(c.key, question, answer, i.id) !== null);
     const blank = !!question && field?.content === '空欄';
     const own = c.answer.fields.filter((f) => f.role === 'answer' && !f.deleted && f.question_id === questionId);
     // 設問が丸ごと白紙なら、サーバーが先頭の項目で満点を引く
@@ -935,7 +978,7 @@ export const useStudio = create<Studio>()((set, get) => {
         : null;
     const sectionId = question ? initialSection(c.pid, c.answer, question, field) : null;
     // 説明を書かずに離れたら指摘は残らず、付けてある × がそのまま残る
-    const judged = blank || question?.method === '減点' ? null : lossOf(c.key, question, c.answer, itemId);
+    const judged = blank || question?.method === '減点' ? null : lossOf(c.key, question, answer, itemId);
     return {
       id: uuid(),
       page,
@@ -1058,7 +1101,10 @@ export const useStudio = create<Studio>()((set, get) => {
     for (const key of keys) {
       const [pid, aid] = key.split('/');
       if (!found.has(pid)) {
-        if (!s.projects.some((p) => p.id === pid)) found.set(pid, null);
+        if (!s.projects.some((p) => p.id === pid)) {
+          if (s.health?.unreadable) continue;       // 消えたのでなく、読めないだけかもしれない
+          found.set(pid, null);
+        }
         else {
           const project = await api.getProject(pid).catch(() => undefined);
           if (project === undefined) continue;
@@ -1068,6 +1114,13 @@ export const useStudio = create<Studio>()((set, get) => {
       const answer = found.get(pid)?.answers.find((a) => a.id === aid);
       if (!answer) dropDrafts(key);
       else {
+        for (const map of ['issueDrafts', 'commentDrafts', 'overallDrafts'] as const) {
+          for (const k of Object.keys(get()[map])) {
+            if ((k !== key && !k.startsWith(`${key}/`)) || !isOutdated(k, answer)) continue;
+            set((st) => ({ [map]: omit(st[map] as Record<string, unknown>, k) }));
+            get().toast({ tone: 'warn', message: '後から書き直した文があるので、前の書きかけは入れませんでした。' });
+          }
+        }
         // 点を選んでいない控えが、もう指摘になっていれば片付ける
         for (const d of get().unsavedDrafts[key] ?? []) {
           if (!d.chosen && answer.issues.some((i) => i.id === d.id)) {
@@ -1229,6 +1282,60 @@ export const useStudio = create<Studio>()((set, get) => {
     else if (drafted && current()?.key === c.key) showQuestion(drafted);
   };
 
+  const openNow = async (aid: string, pid?: string) => {
+    const seq = ++openSeq;
+    let project = get().project;
+    if (pid && pid !== project?.id) {
+      await get().flushDrafts();
+      try {
+        project = await api.getProject(pid);
+      } catch (e) {
+        get().fail(e);
+        return;
+      }
+      if (seq !== openSeq) return;
+      showProject(project);
+    }
+    if (!project) return;
+    const projectId = project.id;
+    const seen = seenPage(projectId, aid);
+    if (get().answerId && get().answerId !== aid) void get().flushDrafts();
+    set((s) => ({
+      ...leaveAnswer(),
+      answerId: aid,
+      expandedProjectIds: { ...s.expandedProjectIds, [projectId]: true },
+    }));
+    try {
+      const env = await fetchAnswer(projectId, aid);
+      // 答案の番号は案件ごとに重なるので、案件も合わせて見る
+      if (get().answerId !== aid || get().project?.id !== projectId) return;
+      const assignment = assignmentOf(get().project, env.answer);
+      const firstField = env.answer.fields
+        .filter((f) => f.role === 'answer' && !f.deleted)
+        .sort((a, b) => a.page - b.page || a.box[1] - b.box[1])[0];
+      set({
+        activeQuestionId: questionToResume(projectId, aid, seen, env.answer.fields, assignment?.questions.map((q) => q.id) ?? []),
+        page: seen !== null && seen <= env.answer.page_count ? seen : firstField?.page ?? 1,
+      });
+    } catch (e) {
+      get().fail(e);
+    }
+  };
+
+  /** 指摘を、紙の記号の順に移る */
+  const moveIssue = (delta: number) => {
+    const c = current();
+    if (!c || !c.answer.issues.length) return;
+    const marks = c.env.score;
+    const list = [...c.answer.issues].sort((a, b) =>
+      markOf(marks, a).localeCompare(markOf(marks, b), 'ja'));
+    const at = list.findIndex((i) => i.id === get().selectedIssueId);
+    const next = at < 0 ? (delta > 0 ? 0 : list.length - 1) : (at + delta + list.length) % list.length;
+    // J / K はキーで順に直していく操作なので、数字キーを止めない
+    get().selectIssue(list[next].id);
+    set({ keyGuard: { id: list[next].id, bumped: 0, another: null, stepped: true } });
+  };
+
   /** 設問の番号が変わったら、この画面だけにある物（書きかけ・開いている設問・覚えている区分）も新しい番号へ移す */
   const renumber = (pid: string, assignmentId: string, keys: string[], to: NewNumbers, body: AssignmentInput) => {
     const moved = <T,>(map: Record<string, T>, name: (id: string) => string | null, change: (v: T, id: string) => T = (v) => v) =>
@@ -1341,6 +1448,7 @@ export const useStudio = create<Studio>()((set, get) => {
     answerDrafts: {},
     transcriptDrafts: {},
     saveState: 'idle',
+    storage: null,
     inflight: 0,
     connection: 'online',
     reconnects: 0,
@@ -1446,42 +1554,11 @@ export const useStudio = create<Studio>()((set, get) => {
     },
 
     async openAnswer(aid, pid) {
-      const seq = ++openSeq;
-      let project = get().project;
-      if (pid && pid !== project?.id) {
-        await get().flushDrafts();
-        try {
-          project = await api.getProject(pid);
-        } catch (e) {
-          get().fail(e);
-          return;
-        }
-        if (seq !== openSeq) return;
-        showProject(project);
-      }
-      if (!project) return;
-      const projectId = project.id;
-      const seen = seenPage(projectId, aid);
-      if (get().answerId && get().answerId !== aid) void get().flushDrafts();
-      set((s) => ({
-        ...leaveAnswer(),
-        answerId: aid,
-        expandedProjectIds: { ...s.expandedProjectIds, [projectId]: true },
-      }));
+      const release = holdOn();      // 開くまでに押したキーは、開いた答案に効く
       try {
-        const env = await fetchAnswer(projectId, aid);
-        // 答案の番号は案件ごとに重なるので、案件も合わせて見る
-        if (get().answerId !== aid || get().project?.id !== projectId) return;
-        const assignment = assignmentOf(get().project, env.answer);
-        const firstField = env.answer.fields
-          .filter((f) => f.role === 'answer' && !f.deleted)
-          .sort((a, b) => a.page - b.page || a.box[1] - b.box[1])[0];
-        set({
-          activeQuestionId: questionToResume(projectId, aid, seen, env.answer.fields, assignment?.questions.map((q) => q.id) ?? []),
-          page: seen !== null && seen <= env.answer.page_count ? seen : firstField?.page ?? 1,
-        });
-      } catch (e) {
-        get().fail(e);
+        await openNow(aid, pid);
+      } finally {
+        release();
       }
     },
 
@@ -1802,6 +1879,7 @@ export const useStudio = create<Studio>()((set, get) => {
     },
 
     toast(t) {
+      if (t.tone === 'success' && get().storage) return;       // 残っていない物を、できたと言わない
       // 画面に出すのは1つ（6秒）。止まった知らせは、あとから来た軽い知らせで消さない
       set((s) => ({ toasts: [...s.toasts.filter((x) => x.tone === 'stop' && x.message !== t.message), { ...t, id: uuid() }] }));
     },
@@ -1820,6 +1898,7 @@ export const useStudio = create<Studio>()((set, get) => {
       window.clearTimeout(restoredTimer);
       if (!up) {
         set({ connection: 'offline' });
+        letGo();
         return;
       }
       if (get().connection !== 'offline') return;
@@ -1860,7 +1939,7 @@ export const useStudio = create<Studio>()((set, get) => {
       }
     },
 
-    async snapSelection({ page, rect, start, end, unit }) {
+    async snapSelection({ page, rect, start, end, unit, another }) {
       const c = current();
       if (!c) return;
       if (c.answer.layout_status === 'detecting') {
@@ -1870,6 +1949,7 @@ export const useStudio = create<Studio>()((set, get) => {
       const seq = ++snapSeq;
       set({ isSnapping: true, outside: null });
       try {
+        await discarding;      // 前の指摘を離れて消える枠に、付けない
         const snap = await api.snap(c.pid, c.aid, { page, rect, start, end, unit, field_id: null });
         if (seq !== snapSeq || get().project?.id !== c.pid || get().answerId !== c.aid) return;
         const retargetId = get().retargetId;
@@ -1882,7 +1962,7 @@ export const useStudio = create<Studio>()((set, get) => {
           void patchIssueById(retargetId, { target: snap.target });
           return;
         }
-        if (snap.existing_issue_ids.length && (!snap.target || isOneWord(snap.target, snap, get().units[`${c.key}/${page}`]))) {
+        if (!another && snap.existing_issue_ids.length && (!snap.target || isOneWord(snap.target, snap, get().units[`${c.key}/${page}`]))) {
           const id = snap.existing_issue_ids[0];
           get().selectIssue(id, false);
           const target = snap.target;
@@ -1924,8 +2004,8 @@ export const useStudio = create<Studio>()((set, get) => {
           notesOpen: false,
           selectedIssueId: null,
           activeQuestionId: next.question_id,
-          // × を付けてある所なら点は決まっているので、すぐ文を書ける
-          focusRequest: { target: next.auto && !isBlankField(c.answer, next) ? 'corrected' : 'score', nonce: s.focusRequest.nonce + 1 },
+          // 点が先に付いている所でも、なぞった後の最初の数字は点。文は、字を打てばそのまま入る
+          focusRequest: { target: 'score', nonce: s.focusRequest.nonce + 1 },
         }));
         if (snap.reasons.includes('multi_field')) {
           get().toast({ tone: 'info', message: '1つの指摘は1つの欄までです。', detail: '重なりの大きい欄を選びました。' });
@@ -2029,8 +2109,10 @@ export const useStudio = create<Studio>()((set, get) => {
       }
     },
 
-    selectIssue(id, jump = true, guard = true) {
+    selectIssue(id, jump = true) {
       const c = current();
+      // 作っている途中の指摘は、続けて打った文がまだ控えにしかない。届いた分を開くと、その文を消してしまう
+      if (c && id && creating.has(id) && get().unsavedDrafts[c.key]?.some((d) => d.id === id)) { get().openDraft(id); return; }
       const prev = get().selectedIssueId;
       if (c && prev && prev !== id) {
         const draftKey = `${c.key}/${prev}`;
@@ -2050,7 +2132,7 @@ export const useStudio = create<Studio>()((set, get) => {
         pending: null,
         ...(left ? { cardQuestionId: left } : {}),
         retargetId: null,
-        keyGuard: id && guard ? { id, bumped: 0, another: null } : null,
+        keyGuard: id ? { id, bumped: 0, another: null } : null,
         ...(id ? { notesOpen: false } : {}),
         ...(issue ? { activeQuestionId: issue.question_id } : {}),
         ...(jump && page ? { page } : {}),
@@ -2058,15 +2140,13 @@ export const useStudio = create<Studio>()((set, get) => {
     },
 
     stepIssue(delta) {
-      const c = current();
-      if (!c || !c.answer.issues.length) return;
-      const marks = c.env.score;
-      const list = [...c.answer.issues].sort((a, b) =>
-        markOf(marks, a).localeCompare(markOf(marks, b), 'ja'));
-      const at = list.findIndex((i) => i.id === get().selectedIssueId);
-      const next = at < 0 ? (delta > 0 ? 0 : list.length - 1) : (at + delta + list.length) % list.length;
-      // J / K はキーで順に直していく操作なので、数字キーを止めない
-      get().selectIssue(list[next].id, true, false);
+      // 作っている・消している指摘があれば、届いてから、紙の記号の順に移る
+      const now = current();
+      if (now && get().connection !== 'offline' && (creating.size || (get().inflight && now.answer.issues.length))) {
+        void holdWhile(get().flushDrafts().then(() => { if (current()?.key === now.key) moveIssue(delta); }));
+        return;
+      }
+      moveIssue(delta);
     },
 
     bumpKeyGuard() {
@@ -2255,6 +2335,7 @@ export const useStudio = create<Studio>()((set, get) => {
         if (next.on_answer_auto) next.on_answer = composeOnAnswer(next.error_kind, next.corrected);
         return next;
       };
+      if (get().keyGuard) set({ keyGuard: null });      // 書き始めたら、見ているだけではない
       if (p) {
         set({ pending: { ...p, text: apply(p.text) } });
         return;
@@ -2278,7 +2359,7 @@ export const useStudio = create<Studio>()((set, get) => {
       const draft = c && get().unsavedDrafts[c.key]?.find((d) => d.id === id);
       if (!c || !draft) return;
       if (get().pending?.id === id) return;
-      if (c.answer.issues.some((i) => i.id === id)) {
+      if (!creating.has(id) && c.answer.issues.some((i) => i.id === id)) {
         get().selectIssue(id, false);
         return;
       }
@@ -2287,6 +2368,8 @@ export const useStudio = create<Studio>()((set, get) => {
       get().selectIssue(null);
       set((s) => ({
         pending: { ...draft, resumed: true },
+        // 点の決まった指摘は、送っている間も、届いた後と同じに、見ているだけとして開く
+        keyGuard: draft.chosen ? { id, bumped: 0, another: null } : null,
         notesOpen: false,
         mode: 'annotate',
         activeQuestionId: draft.question_id,
@@ -2351,11 +2434,11 @@ export const useStudio = create<Studio>()((set, get) => {
     },
 
     undo() {
-      void step('undo');
+      void holdWhile(step('undo'));
     },
 
     redo() {
-      void step('redo');
+      void holdWhile(step('redo'));
     },
 
     setJudgement(itemId, result, points) {
@@ -2448,6 +2531,7 @@ export const useStudio = create<Studio>()((set, get) => {
     /** 間引き中の入力をすぐ送り、送り終わるまで待つ */
     async flushDrafts() {
       sendTyped();
+      [...unsent.keys()].forEach((resend) => resend());
       const each = (map: Record<string, unknown>, send: (pid: string, aid: string, rest: string) => unknown) => {
         for (const key of Object.keys(map)) {
           const [pid, aid, ...rest] = key.split('/');
@@ -2475,11 +2559,11 @@ export const useStudio = create<Studio>()((set, get) => {
     },
 
     discardField(pid, aid, fieldId) {
-      void enqueue(pid, aid, (revision) => api.discardField(pid, aid, revision, { field_id: fieldId }).catch((e) => {
+      discarding = holdWhile(enqueue(pid, aid, (revision) => api.discardField(pid, aid, revision, { field_id: fieldId }).catch((e) => {
         const err = toApiRequestError(e);
         // 指摘が付いた枠などは消さない決まりなので、断られても知らせない
         if (err.isNetwork || err.isRevisionConflict) throw e;
-      })).then((ok) => { if (ok) set({ units: {} }); });
+      })).then((ok) => { if (ok) set({ units: {} }); }));
     },
 
     async editLayout(edits) {

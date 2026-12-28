@@ -1,6 +1,6 @@
 /** PDF を受け取る所（置く枠・箱の中の行）。押して選ぶ・ドロップするの両方を受ける */
 import { useRef, useState, type DragEvent, type ReactNode } from 'react';
-import { BookOpen, FileText, Loader2, X } from 'lucide-react';
+import { ArrowDownUp, BookOpen, FileText, Loader2, X } from 'lucide-react';
 import { useLate } from '../../lib/late';
 import { BoxRow, Button, IconButton, cx } from '../../ui';
 
@@ -12,9 +12,6 @@ export function pickPdfs(list: FileList | null) {
   const pdfs = all.filter((f) => f.name.toLowerCase().endsWith('.pdf') && f.size <= MAX_BYTES);
   return { pdfs, rejected: all.length - pdfs.length };
 }
-
-/** 名前に「解説」があれば解答解説。置き場の外に落とされたときの見分けに使う */
-export const looksLikeAnswerKey = (name: string) => name.normalize('NFC').includes('解説');
 
 function usePdfInput({ multiple, disabled, onFiles }: { multiple?: boolean; disabled?: boolean; onFiles: (list: FileList) => void }) {
   const ref = useRef<HTMLInputElement>(null);
@@ -72,10 +69,18 @@ export function PdfSlot({ label, hint, multiple, disabled, autoFocus, over, clas
 
 const SPIN = <Loader2 aria-hidden className="animate-spin" />;
 const TAKING = '取り込み中…';
+/** 答案か解答解説かを、中身から言い切れない物 */
+const UNSURE = '答案か解答解説か、確かめてください';
+
+/** 答案と解答解説を取り違えた時に、1回で入れ替える */
+const TurnButton = ({ name, to, disabled, onTurn }: { name: string; to: '答案' | '解答解説'; disabled?: boolean; onTurn: () => void }) => (
+  <IconButton label={`${to}にする`} aria-label={`${name} を${to}にする`} disabled={disabled} onClick={onTurn}><ArrowDownUp aria-hidden /></IconButton>
+);
 
 /** 箱の中の、受け取った PDF の行。waiting は、いまその PDF を渡している間 */
-export function FileRow({ name, title = name, note, icon = <FileText aria-hidden />, removeLabel = `${name} を取り除く`, disabled, waiting = false, onRemove, children }: {
-  name: string; title?: string; note?: ReactNode; icon?: ReactNode; removeLabel?: string; disabled?: boolean; waiting?: boolean; onRemove: () => void; children?: ReactNode;
+export function FileRow({ name, title = name, note, icon = <FileText aria-hidden />, removeLabel = `${name} を取り除く`, disabled, waiting = false, unsure = false, onTurn, onRemove, children }: {
+  name: string; title?: string; note?: ReactNode; icon?: ReactNode; removeLabel?: string; disabled?: boolean; waiting?: boolean;
+  unsure?: boolean; /** 解答解説にする */ onTurn?: () => void; onRemove: () => void; children?: ReactNode;
 }) {
   const late = useLate(waiting);
   return (
@@ -83,17 +88,18 @@ export function FileRow({ name, title = name, note, icon = <FileText aria-hidden
       {late ? SPIN : icon}
       <span className="flex min-w-0 flex-1 gap-1" title={title}>
         <span className="truncate">{name}</span>
-        {(late || note) && <span className="t3-muted t3-num shrink-0">{late ? TAKING : note}</span>}
+        {(late || unsure || note) && <span className={cx('t3-num shrink-0', unsure && !late ? 't3-warn' : 't3-muted')}>{late ? TAKING : unsure ? UNSURE : note}</span>}
       </span>
       {children}
+      {onTurn && <TurnButton name={name} to="解答解説" disabled={disabled} onTurn={onTurn} />}
       <IconButton label={removeLabel} disabled={disabled} onClick={onRemove}><X aria-hidden /></IconButton>
     </BoxRow>
   );
 }
 
 /** 箱の中の、解答解説の行。まだない時は「選ぶ」を出す。どちらの時も、行に置けば入る（あれば差し替わる） */
-export function AnswerKeyRow({ file, hint = 'あとでも足せます', disabled, waiting = false, onFiles, onRemove }: {
-  file: File | null; hint?: string; disabled?: boolean; waiting?: boolean; onFiles: (list: FileList) => void; onRemove: () => void;
+export function AnswerKeyRow({ file, hint = 'あとでも足せます', disabled, waiting = false, unsure = false, onTurn, onFiles, onRemove }: {
+  file: File | null; hint?: string; disabled?: boolean; waiting?: boolean; unsure?: boolean; /** 答案にする */ onTurn: () => void; onFiles: (list: FileList) => void; onRemove: () => void;
 }) {
   const pdf = usePdfInput({ disabled, onFiles });
   const late = useLate(waiting && !!file);
@@ -102,10 +108,10 @@ export function AnswerKeyRow({ file, hint = 'あとでも足せます', disabled
       {late ? SPIN : <BookOpen aria-hidden />}
       <span className="flex min-w-0 flex-1 gap-1" title={file?.name}>
         <span className="truncate">{pdf.over ? 'ここで離すと取り込みます' : file?.name ?? '解答解説 PDF'}</span>
-        {!pdf.over && <span className="t3-muted shrink-0">{late ? TAKING : file ? '解答解説' : hint}</span>}
+        {!pdf.over && <span className={cx('shrink-0', file && unsure && !late ? 't3-warn' : 't3-muted')}>{late ? TAKING : !file ? hint : unsure ? UNSURE : '解答解説'}</span>}
       </span>
       {file
-        ? <IconButton label={`${file.name} を取り除く`} disabled={disabled} onClick={onRemove}><X aria-hidden /></IconButton>
+        ? <><TurnButton name={file.name} to="答案" disabled={disabled} onTurn={onTurn} /><IconButton label={`${file.name} を取り除く`} disabled={disabled} onClick={onRemove}><X aria-hidden /></IconButton></>
         : <Button size="small" aria-label="解答解説 PDF を選ぶ" disabled={disabled} onClick={pdf.open}>選ぶ</Button>}
       {pdf.input}
     </BoxRow>

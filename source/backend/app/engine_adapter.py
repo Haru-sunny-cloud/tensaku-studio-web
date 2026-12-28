@@ -60,7 +60,7 @@ FULL_MARK = "正しく書けています。"     # 満点の設問にまとめ�
 CONTINUED = "続きのページを組む"
 # 検出した枠は、番号の字や線の内側ぎりぎり。印が隣の字に触れず、講評が欄いっぱいに入るよう、組む時だけ少し広げる
 SHEET_MARGIN = {"number": (-0.0042, -0.0036, 0.0024, 0.0019), "overall": (-0.0030, -0.0028, 0.0045, 0.0032)}
-ADAPTER_VERSION = b"15"        # Studio 側の組み方（`_adapt` など）を変えたら上げる。前に組んだ返却PDF を使い回さない
+ADAPTER_VERSION = b"16"        # Studio 側の組み方（`_adapt` など）を変えたら上げる。前に組んだ返却PDF を使い回さない
 
 SHEET_ROLES = {"score": "得点欄", "total": "総得点欄", "grader": "添削者欄", "overall": "講評欄", "message": "一言欄",
                "number": "小問番号", "name": "記名欄", "note": "注意書き"}

@@ -66,6 +66,7 @@ class KeyPlace(Model):
     """解答解説の中の、設問の場所。y はページの高さに対する割合。"""
     page: int
     y: float
+    basis: KeyPlace | None = None       # 「【採点基準】」の節での場所
 
 class FieldSectionDefault(Model):
     question_id: str
@@ -661,6 +662,7 @@ class Health(Model):
     engine_ok: bool
     ocr: Literal["ready", "loading", "disabled", "unavailable"]
     problems: list[str]
+    unreadable: int = 0
 
 class AnswerUpdatedEvent(Model):
     type: Literal["answer.updated"]

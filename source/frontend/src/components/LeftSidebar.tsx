@@ -274,6 +274,7 @@ function SectionToggle({ label, count, open, onClick }: { label: string; count: 
 export function LeftSidebar() {
   const projects = useStudio((s) => s.projects);
   const booted = useStudio((s) => s.booted);
+  const unreadable = useStudio((s) => s.health?.unreadable ?? 0);
   const surname = useStudio((s) => s.settings?.grader_surname ?? '');
   const openProjectId = useStudio((s) => (s.answerId ? s.project?.id : undefined));
   const goHome = useStudio((s) => s.goHome);
@@ -337,7 +338,8 @@ export function LeftSidebar() {
       <div className="t3-scroll flex min-h-0 flex-1 flex-col px-2 pb-2">
         {!!active.length && <SectionToggle label="作業中" count={active.length} open={activeOpen || !!query} onClick={() => setActiveOpen(!activeOpen)} />}
         {(activeOpen || !!query) && <ul>{active.map(item)}</ul>}
-        {booted && !projects.length && <p className={NOTE}>講座はまだありません</p>}
+        {unreadable > 0 && <p role="status" className={NOTE}>開けない講座が{unreadable}つ（消えていません。ページを読み込み直してください）</p>}
+        {booted && !projects.length && !unreadable && <p className={NOTE}>講座はまだありません</p>}
         {!!projects.length && !hasHit && <p role="status" className={NOTE}>{search.loading ? '探しています…' : '見つかりません'}</p>}
         {query && search.failed && <p role="status" className={NOTE}>読み込めない講座があり、答案名では探せていません</p>}
         {!!done.length && (
