@@ -11,7 +11,7 @@ let count = 0;
 
 /** 読み取りの係。2つに分けて、同時に読む */
 const readers = [];
-const read = (width, bytes) => new Promise((done) => {
+function hireReaders() {
   if (!readers.length) {
     for (let i = 0; i < 2; i++) {
       const w = new Worker(new URL('ocr.js', self.location.href), { type: 'module' });
@@ -21,6 +21,9 @@ const read = (width, bytes) => new Promise((done) => {
       readers.push(w);
     }
   }
+}
+const read = (width, bytes) => new Promise((done) => {
+  hireReaders();
   const w = readers.reduce((a, b) => (b.busy < a.busy ? b : a));
   if (w.broken) { done(undefined); return; }
   const id = ++count;
@@ -45,12 +48,38 @@ function save() {
   return saving;
 }
 
+/** 初めに受け取る物の大きさの合計（Pyodide 0.29.0 の本体と、下の loadPackage の物）。版か物を替えたら、測り直す */
+const PARTS = 47_558_658;
+/** 届いたバイト数を数えて、棒に本当の進みを出す。前に開いた時の控えがあれば、すぐ終わる */
+function countParts(tell) {
+  const plain = self.fetch;
+  let got = 0;
+  let told = 0;
+  self.fetch = async (...args) => {
+    const res = await plain(...args);
+    if (!res.ok || !res.body || !(res.url || String(args[0]?.url ?? args[0])).includes('/pyodide/')) return res;
+    const counted = res.body.pipeThrough(new TransformStream({
+      transform(chunk, out) {
+        got += chunk.byteLength;
+        const now = Math.min(1, got / PARTS);
+        if (now - told >= 0.01) { told = now; tell(now); }
+        out.enqueue(chunk);
+      },
+    }));
+    return new Response(counted, { status: res.status, statusText: res.statusText, headers: res.headers });
+  };
+  return () => { self.fetch = plain; };
+}
+
 async function boot() {
-  const step = (n) => self.postMessage({ type: 'progress', step: n });
+  const step = (n, share) => self.postMessage({ type: 'progress', step: n, share });
+  let at = 0;
+  const stop = countParts((share) => step(at, share));
   py = await loadPyodide();
-  step(1);
+  at = 1;
   await py.loadPackage(['pymupdf', 'opencv-python', 'numpy', 'pydantic', 'pillow', 'fastapi', 'starlette', 'ssl'], { messageCallback() {} });
-  step(2);
+  stop();
+  step(2, 1);
   const zip = await (await fetch(new URL(`app.zip?v=${new URL(self.location.href).searchParams.get('v')}`, here))).arrayBuffer();
   py.FS.mkdir('/app');
   py.unpackArchive(zip, 'zip', { extractDir: '/app' });
@@ -79,9 +108,10 @@ runtime.attach()
       asked.set(id, done);
       const data = pdf.toJs();
       self.postMessage({ type: 'build', id, project, settings, answer, pdf: data }, [data.buffer]);
-    }), read);
+    }), read, (ticket, done) => self.postMessage({ type: 'sheet', ticket, done }));
   }
   self.postMessage({ type: 'ready' });
+  if (role === 'ui') hireReaders();       // 答案を置いてからでなく、開いた時に字を読む用意をしておく
 }
 const ready = boot().catch((e) => { self.postMessage({ type: 'failed', detail: String(e?.message ?? e).slice(-1500) }); throw e; });
 
@@ -104,7 +134,7 @@ self.onmessage = async ({ data }) => {
     // Python の待ち受けは、then を付けて初めて動き出す
     runtime.listen(data.project, (event) => {
       self.postMessage({ type: 'event', project: data.project, data: event });
-      void save();        // 枠の検出や組版の結果も残す
+      if (!event.includes('"status":"running"')) void save();        // 枠の検出や組版の結果も残す。途中の進みでは、残す物は変わらない
     }).then(() => {}, warn);
   } else if (data.type === 'built') {
     asked.get(data.id)?.(data.zip ? py.toPy(data.zip).tobytes() : undefined);

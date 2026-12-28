@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import pymupdf
 
+from .overhang import row_extents
+
 PICTURE = "答案の絵"            # 道具の「命令」に足す名前
 DPI = 170
 QUALITY = 70
@@ -28,6 +30,8 @@ class Pictures:
         read = lambda name: json.loads((folder / name).read_text(encoding="utf-8"))
         self.places = read("位置.json")["指摘"]
         self.rows = {k: v["行"] for k, v in read("行の位置.json")["欄"].items()}
+        reading = read("読み取り.json")
+        self.boxes = [(x.get("欄ID"), x["ページ"], x["枠"]) for x in [*reading["欄"], *reading["用紙の欄"]]]
         self.source = folder.parent.parent / "受領" / f"{folder.name}.pdf"
         self.clips: dict[str, tuple[pymupdf.Rect, bytes]] = {}
 
@@ -38,19 +42,49 @@ class Pictures:
         if field["欄ID"] not in self.clips:
             with pymupdf.open(self.source) as doc:
                 page = doc[field["ページ"] - 1]
-                area = self._written(page, field)
+                extents = self._extents(page, field)
+                area = self._written(page, field, extents)
                 shown = page.get_pixmap(clip=area, dpi=DPI, colorspace=pymupdf.csGRAY, annots=False)
+                shown = self._clear_outside(shown, page, field, area, extents)
                 self.clips[field["欄ID"]] = area, shown.tobytes("jpg", jpg_quality=QUALITY)
         return self.clips[field["欄ID"]]
 
-    def _written(self, page, field: dict) -> pymupdf.Rect:
+    def _others(self, field: dict) -> list[list[float]]:
+        return [box for name, page, box in self.boxes if page == field["ページ"] and name != field["欄ID"]]
+
+    def _extents(self, page, field: dict) -> list[tuple[float, float]]:
+        """行ごとの左右。枠の外まで書いた字があれば、そこまで。"""
+        pix = page.get_pixmap(dpi=144, colorspace=pymupdf.csGRAY, annots=False)
+        gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
+        return row_extents(gray, field["枠"], [(r["上"], r["下"]) for r in self.rows.get(field["欄ID"], [])], self._others(field))
+
+    def _clear_outside(self, shown, page, field: dict, area: pymupdf.Rect, extents: list[tuple[float, float]]):
+        """枠の外は、はみ出した字のある行の、その字の所だけを残して白くする。隣の設問番号や得点欄の線を載せない。"""
+        w, h, zoom = page.rect.width, page.rect.height, DPI / 72
+        x0, _, x1, _ = field["枠"]
+        if area.x0 >= x0 * w and area.x1 <= x1 * w:
+            return shown
+        ys, xs = np.mgrid[0:shown.height, 0:shown.width]
+        x, y = (xs + shown.x) / zoom / w, (ys + shown.y) / zoom / h
+        keep = (x >= x0) & (x <= x1)
+        for row, (left, right) in zip(self.rows.get(field["欄ID"], []), extents):
+            on = lambda line: line[0] + line[1] * x
+            keep |= (x >= left) & (x <= right) & (y >= on(row["上"])) & (y <= on(row["下"]))
+        for a, b, c, d in self._others(field):
+            keep &= ~((x >= a - 0.0015) & (x <= c + 0.0015) & (y >= b - 0.0015) & (y <= d + 0.0015)) | ((x >= x0) & (x <= x1))
+        gray = np.frombuffer(shown.samples, dtype=np.uint8).reshape(shown.height, shown.stride)[:, :shown.width].copy()
+        gray[~keep] = 255
+        return pymupdf.Pixmap(pymupdf.csGRAY, shown.width, shown.height, gray.tobytes(), False)
+
+    def _written(self, page, field: dict, extents: list[tuple[float, float]]) -> pymupdf.Rect:
         w, h = page.rect.width, page.rect.height
         x0, y0, x1, y1 = field["枠"]
         box = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h) & page.rect
         at = lambda line, x: line[0] + line[1] * x
         middle = (x0 + x1) / 2
         used, left, right = [], [], []
-        for row in self.rows.get(field["欄ID"], []):
+        edges = [box.x0, box.x1]
+        for row, (first, last) in zip(self.rows.get(field["欄ID"], []), extents):
             top, bottom = at(row["上"], middle) * h, at(row["下"], middle) * h
             # 罫線を数えないよう、行の内側だけを見る
             band = pymupdf.Rect(box.x0, top + 0.12 * (bottom - top), box.x1, bottom - 0.12 * (bottom - top)) & page.rect
@@ -63,6 +97,7 @@ class Pictures:
                 used.append((top, bottom))
                 left.append(band.x0 + columns[0] * band.width / pix.width)
                 right.append(band.x0 + columns[-1] * band.width / pix.width)
+                edges += [first * w, last * w]
         for place in self.places:                       # 下線の届く所までは必ず入れる
             for s in place["区間"] if place["欄ID"] == field["欄ID"] else []:
                 left.append(s["x0"] * w)
@@ -71,8 +106,12 @@ class Pictures:
                 used.append((y - 6, y))
         if not used:
             return box
-        return pymupdf.Rect(max(box.x0, min(left) - MARGIN), min(t for t, _ in used) - 1,
-                            min(box.x1, max(right) + MARGIN) + 1, max(b for _, b in used) + MARGIN + 1) & page.rect
+        if min(edges) < box.x0:
+            left.append(min(edges))
+        if max(edges) > box.x1:
+            right.append(max(edges))
+        return pymupdf.Rect(max(min(edges), min(left) - MARGIN), min(t for t, _ in used) - 1,
+                            min(max(edges), max(right) + MARGIN) + 1, max(b for _, b in used) + MARGIN + 1) & page.rect
 
     # ---- 並べる
 

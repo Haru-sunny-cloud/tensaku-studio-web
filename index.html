@@ -4,10 +4,19 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232F5BEA'/%3E%3Cpath d='M9 10h14M16 10v13' stroke='white' stroke-width='3.5' fill='none'/%3E%3C/svg%3E" />
+    <script>
+      // 最初の描画より前に明暗を決める。その後は App.tsx の useTheme が受け持つ（控えの名前は studioStore.ts の LAYOUT_KEY）
+      (function () {
+        var theme;
+        try { theme = JSON.parse(localStorage.getItem('tensaku_studio_v5')).theme; } catch (e) { /* 控えがない時は、パソコンの設定に合わせる */ }
+        var dark = theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      })();
+    </script>
     <meta name="robots" content="noindex, nofollow" />
     <title>Tensaku Studio — 直感的PDF添削ワークスペース</title>
-    <script type="module" crossorigin src="./assets/index-ksxyXHG3.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-DDU866ik.css">
+    <script type="module" crossorigin src="./assets/index-Dx4jJOCy.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-QP36T9Dg.css">
   </head>
   <body>
     <div id="root"></div>

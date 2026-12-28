@@ -186,7 +186,7 @@ def _blank_sections(question: Question, issues: list[Issue]) -> set[str]:
             and sum(j.section_id == i.section_id for j in issues) == 1}
 
 
-def _fields_from_top(answer: Answer) -> list[Field]:
+def fields_from_top(answer: Answer) -> list[Field]:
     """解答欄を、ページ → 上から → 左から の順に並べる。真ん中の高さがほぼ同じ欄は、横に並ぶ1段とみなす。"""
     middle = lambda f: (f.box[1] + f.box[3]) / 2
     height = lambda f: f.box[3] - f.box[1]
@@ -202,7 +202,7 @@ def _fields_from_top(answer: Answer) -> list[Field]:
 
 def _reading_order(answer: Answer, issues: list[Issue]) -> list[Issue]:
     """答案を読む順（ページ → 欄の上から → 行 → 左から）。欄全体の指摘はその欄の最後。同じ所なら、付けた順。"""
-    place = {f.id: n for n, f in enumerate(_fields_from_top(answer))}
+    place = {f.id: n for n, f in enumerate(fields_from_top(answer))}
 
     def key(issue: Issue) -> tuple:
         first = issue.target.spans[0] if issue.target.spans else None
@@ -537,7 +537,7 @@ _RECONFIRM = re.compile(r": (?:基準にない誤りで |裁量で |段階法で
 def score_answer(assignment: Assignment, answer: Answer) -> Score:
     """小計・合計・記号・点の表示・警告。編集のたびに呼べる（ファイルも子プロセスも使わない）。"""
     if not assignment.questions:
-        raise StudioError("NO_QUESTIONS", "設問がまだありません。", "課題の設定で設問を足してください。", status=409)
+        raise StudioError("NO_QUESTIONS", "設問がまだありません。", "「設問と配点を直す」で設問を足してください。", status=409)
     resolved = resolve(assignment, answer)
     targets = build_targets(answer)
     criteria = build_criteria(assignment, resolved)
@@ -793,6 +793,32 @@ def unblank_judged(assignment: Assignment, answer: Answer, question_ids: set[str
                 and not any(i.question_id == q.id and i.category == "白紙" for i in answer.issues) and is_blank_question(q, answer):
             for f in answer_fields(answer, q.id):
                 f.content = "文"
+
+
+def unmarked_questions(assignment: Assignment, answer: Answer) -> list[str]:
+    """まだ採点していない減点の設問。指摘がなければ満点になるので、点だけでは、確かめた満点と見分けられない。
+
+    ○・指摘・判定・短評がある設問と、白紙の設問は、採点した物とみなす。画面の `lib/unmarked.ts` と同じ決まり。
+    """
+    judged = {j.item_id for j in answer.judgements}
+    marked = {*answer.correct, *(i.question_id for i in answer.issues), *(c.question_id for c in answer.comments if c.body.strip())}
+    return [q.id for q in assignment.questions if q.method == "減点" and q.id not in marked
+            and not any(i.id in judged for i in q.items) and not is_blank_question(q, answer)]
+
+
+def settled_questions(assignment: Assignment, answer: Answer) -> list[str]:
+    """採点の済んだ答案（取り込んだ答案・前の版で書き出した答案）で、○ とみなす設問。指摘のない減点の設問。"""
+    found = {i.question_id for i in answer.issues}
+    return [q.id for q in assignment.questions if q.method == "減点" and q.id not in found]
+
+
+def put_correct(assignment: Assignment, answer: Answer, question_ids: list[str], on: bool) -> None:
+    """減点の設問を「正しい」とする・取り消す。送られた設問だけを変える。"""
+    allowed = {q.id for q in assignment.questions if q.method == "減点"}
+    if not allowed.issuperset(question_ids):
+        raise StudioError("VALIDATION_ERROR", "○を付けられない設問です。", "設問を選び直してください。", where={"answer_id": answer.id})
+    chosen = (set(answer.correct) | set(question_ids)) if on else set(answer.correct) - set(question_ids)
+    answer.correct = [q.id for q in assignment.questions if q.id in chosen]
 
 
 def put_judgements(assignment: Assignment, answer: Answer, inputs: list[JudgementInput]) -> None:

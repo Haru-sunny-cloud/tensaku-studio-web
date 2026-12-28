@@ -2,6 +2,7 @@
 import { useEffect, useRef } from 'react';
 import { useCurrent, useStudio } from '../../store/studioStore';
 import { questionName } from '../../lib/labels';
+import { withAhead } from '../../lib/typeAhead';
 import { Button, Select } from '../../ui';
 
 const WIDTH = 300;
@@ -13,7 +14,8 @@ export function OutsidePrompt({ width, height }: { width: number; height: number
   const confirm = useStudio((s) => s.pointOutside);
   const dismiss = useStudio((s) => s.dismissOutside);
   const yes = useRef<HTMLButtonElement>(null);
-  useEffect(() => { yes.current?.focus({ preventScroll: true }); }, [trace?.rect]);
+  // 先に文を打っていたら、その欄から手を離させない
+  useEffect(() => { if (!document.activeElement?.closest('[data-ahead]')) yes.current?.focus({ preventScroll: true }); }, [trace?.rect]);
   if (!trace || !assignment) return null;
 
   const [x0, y0, x1, y1] = trace.rect;
@@ -35,7 +37,7 @@ export function OutsidePrompt({ width, height }: { width: number; height: number
         </div>
         <div className="mt-3 flex justify-end gap-2">
           <Button size="small" variant="ghost" onClick={dismiss}>やめる</Button>
-          <Button ref={yes} size="small" onClick={() => void confirm()}>指摘する</Button>
+          <Button ref={yes} size="small" onClick={() => void withAhead(confirm)}>指摘する</Button>
         </div>
       </div>
     </>

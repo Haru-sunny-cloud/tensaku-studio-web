@@ -1,17 +1,21 @@
 /** 起動直後の画面。PDF を置く枠が1つ。答案を受け取ったら、同じ列が「課題を作る」画面に変わる */
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Loader2, PanelLeft, PanelRight } from 'lucide-react';
 import { useStudio } from '../store/studioStore';
 import { api, urls } from '../api/client';
 import { answerToResume, seenPage } from '../store/resume';
 import type { ProjectSummary } from '../types/contract';
-import { draftFromSheet, emptyDraft, isUntouched, problemOf, toAssignmentInput, type AssignmentDraft } from '../lib/assignmentDraft';
+import { emptyDraft, fillFromSheet, openFor, problemOf, toAssignmentInput, type AssignmentDraft } from '../lib/assignmentDraft';
+import { uuid } from '../lib/labels';
+import { useLate } from '../lib/late';
 import { splitPanes } from '../lib/panes';
 import { AssignmentForm } from './AssignmentForm';
 import { DraftKeyPane } from './ReferencePane';
 import { ResizeHandle } from './common/ResizeHandle';
 import { AnswerKeyRow, FileRow, PdfSlot, looksLikeAnswerKey, pickPdfs } from './common/PdfSlot';
-import { Box, BoxRow, Button, IconButton } from '../ui';
+import { Box, BoxRow, Button, IconButton, Segmented, cx } from '../ui';
+import { courseTitle, useSameCourse } from '../lib/sameCourse';
+import { useReadable, type Checked } from '../lib/readablePdf';
 import { shortTime } from '../lib/time';
 import { CourseName } from './common/CourseName';
 
@@ -49,17 +53,34 @@ function Start({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+/** 受け取れなかった PDF と、その理由 */
+const Unreadable = ({ list }: { list: Checked['bad'] }) => (
+  <>{list.map(({ file, why }) => <BoxRow key={file.name} kind="sub"><span role="alert" className="t3-small t3-warn">{file.name}: {why}</span></BoxRow>)}</>
+);
+
 /** 課題を作る画面。採点に欠かせないことだけを尋ねる */
-function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, onKey, onRemoveAnswers, onCancel }: {
+function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, share: readShare, missed, checked, onKey, onRemoveAnswers, onCancel }: {
   draft: AssignmentDraft; onDraft: (next: AssignmentDraft) => void;
-  files: File[]; answerKey: File | null; error: string; reading: boolean;
+  files: File[]; answerKey: File | null; error: string; reading: boolean; share: number | null; missed: boolean; checked: Checked | null;
   onKey: (list: FileList | null) => void; onRemoveAnswers: () => void; onCancel: () => void;
 }) {
   const busy = useStudio((s) => s.busy);
-  const problem = problemOf(draft);
+  const noAnswers = !!checked && !checked.good.length;
+  const keyFiles = useMemo(() => (answerKey ? [answerKey] : []), [answerKey]);
+  const badKey = useReadable(keyFiles, false)?.bad ?? [];
+  const taken = checked?.good.length ?? files.length;
+  const open = openFor(draft);
+  /** 仮の「第1回」のまま、読み終わる前に始めない */
+  const unread = reading && open.round;
+  const readingLate = useLate(reading);
+  const projects = useStudio((s) => s.projects);
+  const same = useSameCourse(projects, draft.course, draft.round, !unread && !busy);
+  const [apart, setApart] = useState(false);
+  /** 今ある講座に足す。設問と配点は、その講座の物を使う */
+  const joined = same && !apart ? same : null;
+  const problem = noAnswers ? '読める答案の PDF を入れてください。' : joined ? null : problemOf(draft);
   // 配点や採点のしかたを決めながら、横で解答解説を見る
   const [keyOpen, setKeyOpen] = useState(true);
-  const [active, setActive] = useState<string | null>(null);
   const share = useStudio((s) => s.layout.referenceShare);
   const setLayout = useStudio((s) => s.setLayout);
   const row = useRef<HTMLDivElement>(null);
@@ -77,14 +98,19 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, on
 
   const start = async (e: FormEvent) => {
     e.preventDefault();
-    if (problem || busy) return;
+    if (problem || busy || unread) return;
     const s = useStudio.getState();
+    if (joined) {
+      await s.openProject(joined.project.id);
+      if (useStudio.getState().project?.id === joined.project.id) await s.addAnswers(joined.assignment.id, checked?.good ?? files, badKey.length ? null : answerKey);
+      return;
+    }
     const known = new Set(s.projects.map((p) => p.id));
     const assignment = toAssignmentInput(draft);
-    const ok = await s.createProject({ name: `${assignment.course} 第${assignment.round}回`, assignments: [assignment] }, files, answerKey);
+    const ok = await s.createProject({ name: courseTitle(assignment.course, assignment.round), assignments: [assignment] }, checked?.good ?? files, badKey.length ? null : answerKey);
     // 案件はできたが PDF を渡せなかったとき、押し直しで同じ案件を増やさない
     if (!ok && useStudio.getState().projects.some((p) => !known.has(p.id))) {
-      s.toast({ tone: 'warn', message: '案件は作れましたが、PDF を取り込めませんでした。', detail: '左の課題の「…」から「答案を足す」を選んでください。' });
+      s.toast({ tone: 'warn', message: '講座は作れましたが、PDF を取り込めませんでした。', detail: '左の講座を開いて、「答案を足す」を押してください。' });
       onCancel();
     }
   };
@@ -99,11 +125,22 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, on
       <form className="flex min-w-0 flex-1 flex-col" onSubmit={(e) => void start(e)}>
         <div className="t3-scroll t3-home-scroll">
           <div className="t3-home-col">
-            <AssignmentForm draft={draft} onChange={onDraft} onQuestion={setActive} files={
+            <AssignmentForm draft={draft} onChange={onDraft} missed={missed && open.questions} reading={reading ? { ...open, late: readingLate } : undefined}
+              joined={!!joined} place={same && (
+                <BoxRow>
+                  <span className="t3-box-key">入れ先</span>
+                  <Segmented label="入れ先" value={joined ? 'join' : 'apart'} onChange={(v) => setApart(v === 'apart')}
+                    options={[{ value: 'join', label: '今ある講座に足す' }, { value: 'apart', label: '別に作る' }]} />
+                  <span className="t3-small t3-muted t3-num">答案 {same.project.answers.length}件</span>
+                </BoxRow>
+              )} files={
               <>
-                <FileRow name={files[0].name} title={files.map((f) => f.name).join('\n')} removeLabel="答案を外す" disabled={!!busy} onRemove={onRemoveAnswers}
-                  note={`${files.length > 1 ? `ほか${files.length - 1}件・` : ''}${files.length}人分`} />
-                <AnswerKeyRow file={answerKey} disabled={!!busy} onFiles={onKey} onRemove={() => onKey(null)} />
+                <FileRow name={files[0].name} title={files.map((f) => f.name).join('\n')} removeLabel="答案を外す" disabled={!!busy} waiting={!!busy} onRemove={onRemoveAnswers}
+                  note={`${files.length > 1 ? `ほか${files.length - 1}件・` : ''}${taken ? `${taken}人分` : ''}`} />
+                <Unreadable list={checked?.bad ?? []} />
+                <AnswerKeyRow file={answerKey} disabled={!!busy} waiting={!!busy} onFiles={onKey} onRemove={() => onKey(null)}
+                  hint={joined?.assignment.answer_key_pdf ? '登録済み（置くと差し替えます）' : undefined} />
+                <Unreadable list={badKey} />
                 {error && <BoxRow kind="sub"><span role="alert" className="t3-small t3-warn">{error}</span></BoxRow>}
               </>
             } />
@@ -112,9 +149,9 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, on
         {/* 入力が長くなっても、下まで送らずに押せる */}
         <footer className="t3-home-foot">
           <div>
-            <span role="status" className="t3-small t3-muted min-w-0 flex-1 truncate">{busy ?? (reading ? '答案から設問を読んでいます…' : problem) ?? ''}</span>
+            <span role="status" className="t3-small t3-muted min-w-0 flex-1 truncate">{busy ?? (reading ? `答案から設問を読んでいます…${readShare === null ? '' : ` ${Math.floor(readShare * 100)}%`}` : problem) ?? ''}</span>
             <Button variant="ghost" disabled={!!busy} onClick={onCancel}>やめる</Button>
-            <Button type="submit" variant="primary" disabled={!!problem || !!busy}>
+            <Button type="submit" variant="primary" disabled={!!problem || !!busy || unread}>
               {busy && <Loader2 aria-hidden className="animate-spin" />}添削を始める
             </Button>
           </div>
@@ -125,7 +162,7 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, on
           <ResizeHandle axis="x" direction={-1} label="解答解説の幅" value={panes.key} min={panes.min} max={panes.max} reset={panes.half}
             onChange={(v) => setLayout({ referenceShare: v === panes.half ? 0.5 : v / panes.both })} />
           <aside aria-label="解答解説" className="flex shrink-0 flex-col" style={{ width: panes.key }}>
-            <DraftKeyPane file={answerKey} active={active} ids={draft.questions.map((q) => q.id.trim()).filter(Boolean)} />
+            <DraftKeyPane file={answerKey} />
           </aside>
         </>
       )}
@@ -138,19 +175,22 @@ function CreateAssignment({ draft, onDraft, files, answerKey, error, reading, on
 function ResumeCard({ project: p }: { project: ProjectSummary }) {
   const resume = useStudio((s) => s.resumeProject);
   const [page, setPage] = useState<string | null>(null);
+  const [seen, setSeen] = useState(false);
+  const waiting = useLate(!seen);
   useEffect(() => {
     let alive = true;
     api.getProject(p.id).then((project) => {
       const a = project.answers.find((x) => x.id === answerToResume(p.id, project.answers));
       if (alive && a) setPage(urls.page(p.id, a.id, Math.min(seenPage(p.id, a.id) ?? 1, a.page_count), 72, a.normalized_sha256));
-    }).catch(() => undefined); // 絵が出ないだけなので知らせない
+      else if (alive) setSeen(true);
+    }).catch(() => { if (alive) setSeen(true); }); // 絵が出ないだけなので知らせない
     return () => { alive = false; };
   }, [p.id, p.updated_at]);
   return (
     <button type="button" className="t3-resume" onClick={() => void resume(p.id)}>
       <CourseName name={p.name} className="font-medium" />
       <span className="t3-small t3-muted t3-num">{shortTime(new Date(p.updated_at))}・{p.answer_count}件中{p.exported_count}件 書き出し済み</span>
-      <span className="t3-resume-page">{page && <img src={page} alt="" loading="lazy" draggable={false} />}</span>
+      <span className={cx('t3-resume-page t3-on-paper', waiting && 't3-reading')}>{page && <img src={page} alt="" loading="lazy" draggable={false} onLoad={() => setSeen(true)} onError={() => setSeen(true)} />}</span>
     </button>
   );
 }
@@ -214,18 +254,27 @@ export function HomeView() {
     if (answers.length) setFiles(answers);
     if (keys.length > 1) useStudio.getState().toast({ tone: 'warn', message: '解答解説は1つだけ受け取りました。', detail: keys[0].name });
   };
-  // 答案を受け取ったら、講座名・設問番号・配点を用紙から読んで入れておく。人が書き始めていたら、上書きしない
-  const [reading, setReading] = useState(false);
-  const sheet = files[0];
+  // 答案を受け取ったら、講座名・設問番号・配点を用紙から読んで入れておく。人が書いた所は、上書きしない
+  const checked = useReadable(files);
+  const sheet = checked?.good[0];
+  /** 読み終えた用紙。読み取れなければ missed */
+  const [read, setRead] = useState<{ sheet: File; missed: boolean } | null>(null);
+  const [progress, setProgress] = useState<{ sheet: File; share: number } | null>(null);
+  const reading = !!files.length && (!checked || (!!sheet && read?.sheet !== sheet));
   useEffect(() => {
     if (!sheet) return;
     let alive = true;
-    setReading(true);
-    api.readSheet(sheet)
-      .then((got) => { if (alive && got.questions.length) setDraft((d) => (isUntouched(d) ? draftFromSheet(got) : d)); })
-      .catch(() => undefined) // 読めなければ、手で入れる
-      .finally(() => { if (alive) setReading(false); });
-    return () => { alive = false; setReading(false); };
+    const ticket = uuid();
+    const asking = window.setInterval(() => void api.readSheetProgress(ticket)
+      .then(({ done, total }) => { if (alive && done !== null && total) setProgress({ sheet, share: done / total }); })
+      .catch(() => undefined), 700);        // 進みが出ないだけなので知らせない
+    api.readSheet(sheet, ticket).then((got) => {
+      if (!alive) return;
+      if (got.questions.length) setDraft((d) => fillFromSheet(d, got));
+      setRead({ sheet, missed: !got.questions.length });
+    }).catch(() => { if (alive) setRead({ sheet, missed: true }); })
+      .finally(() => window.clearInterval(asking));
+    return () => { alive = false; window.clearInterval(asking); };
   }, [sheet]);
   const cancel = () => {
     setFiles([]);
@@ -275,7 +324,7 @@ export function HomeView() {
 
   if (files.length) {
     return (
-      <CreateAssignment draft={draft} onDraft={setDraft} files={files} answerKey={answerKey} error={error} reading={reading}
+      <CreateAssignment draft={draft} onDraft={setDraft} files={files} answerKey={answerKey} error={error} reading={reading} share={progress && progress.sheet === sheet ? progress.share : null} missed={!reading && !!read?.missed} checked={checked}
         onKey={acceptKey} onRemoveAnswers={() => { setFiles([]); setError(''); }} onCancel={cancel} />
     );
   }

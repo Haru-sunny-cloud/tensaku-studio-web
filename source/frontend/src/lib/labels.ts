@@ -31,6 +31,12 @@ export function answerLabel(a: Named, all: Named[]): string {
   return a.source_name || `答案${serial(a.id)}`;
 }
 
+/** 画面だけの呼び名。同じ名前のファイルが並ぶ課題では、氏名が入っていれば氏名で見分ける。書き出すファイルの名前には使わない */
+export function screenLabel(a: Named & Pick<Answer, 'student'>, all: Named[]): string {
+  const twin = all.some((x) => x.id !== a.id && x.source_name === a.source_name);
+  return (twin && a.student.name.trim()) || answerLabel(a, all);
+}
+
 export const statusLabel: Record<AnswerStatus, { icon: string; text: string }> = {
   not_started: { icon: '○', text: '未着手' },
   editing: { icon: '●', text: '作業中' },

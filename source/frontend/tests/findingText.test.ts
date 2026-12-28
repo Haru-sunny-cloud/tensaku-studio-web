@@ -33,4 +33,13 @@ describe('指摘の1つの欄', () => {
     expect(toggleBox(on.text, on.caret, on.caret)).toEqual({ text: '一\n二番\n三', caret: 3 });
     expect(toggleBox(on.text, on.text.length, on.text.length).text).toBe(`一\n二番\n${BOX}三`);
   });
+  it('行末の改行しか選ばれていない行は、囲まない', () => {
+    // ⌥⇧↑ で段落を選ぶと、前の行の改行が入る
+    expect(toggleBox('一\n二番\n三', 1, 4).text).toBe(`一\n${BOX}二番\n三`);
+    expect(toggleBox('一\n二番\n三', 2, 5).text).toBe(`一\n${BOX}二番\n三`);
+    expect(toggleBox('一\n\n二番', 1, 5).text).toBe(`一\n\n${BOX}二番`);
+    expect(toggleBox('一\n二番\n三', 0, 4).text).toBe(`${BOX}一\n${BOX}二番\n三`);
+    // 囲んだ後に同じように選べば、やめられる
+    expect(toggleBox(`一\n${BOX}二番\n三`, 1, 5).text).toBe('一\n二番\n三');
+  });
 });

@@ -1,10 +1,10 @@
 import type { Ink } from '../lib/ink';
 import type {
   AnswerEnvelope, AnswerPatch, Answer, ApiError, ApplyTemplateRequest, AssignmentInput, Build, BuildState,
-  CommentsPut, DetectRequest, ExportJob, ExportRequest, Health, IssueCreate, IssuePatch, Job,
+  CommentsPut, CorrectPut, DetectRequest, ExportJob, ExportRequest, Health, IssueCreate, IssuePatch, Job,
   JudgementsPut, LayoutConfirm, LayoutPatch, Nudge, OverallComment, OverallMeasure, PageUnits, Project,
   ProjectCreate, ProjectSummary, SampleImportRequest, SampleInfo, Score, Settings, SheetTemplate,
-  SnapAdjustRequest, SnapRequest, SnapResponse, TemplateCreate, TemplateUpdate, TranscriptInput, SheetReading, ReadLine,
+  SnapAdjustRequest, SnapLettersRequest, SnapRequest, SnapResponse, Target, TemplateCreate, TemplateUpdate, TranscriptInput, SheetReading, ReadLine,
 } from '../types/contract';
 
 export const API_BASE = '/api/v1';
@@ -125,10 +125,20 @@ export const api = {
   },
 
   /** 課題を作る前に、答案の用紙から講座名・設問番号・配点を読む。何も保存されない */
-  readSheet: (file: File) => {
+  readSheet: (file: File, ticket: string) => {
     const form = new FormData();
     form.append('file', file);
-    return request<SheetReading>('/read-sheet', { method: 'POST', form });
+    return request<SheetReading>(`/read-sheet?ticket=${encodeURIComponent(ticket)}`, { method: 'POST', form });
+  },
+
+  /** 用紙の読み取りの進み。数えられない時は null */
+  readSheetProgress: (ticket: string) => request<{ done: number | null; total: number | null }>(`/read-sheet/progress?ticket=${encodeURIComponent(ticket)}`),
+
+  /** 受け取れる PDF か。だめなら、理由を投げる */
+  checkPdf: (file: File, answerSheet: boolean) => {
+    const form = new FormData();
+    form.append('file', file);
+    return request<void>(`/check-pdf?answer_sheet=${answerSheet}`, { method: 'POST', form });
   },
 
   /** 課題を作っている間だけ、解答解説を横に出すために預ける。案件には入らない */
@@ -137,8 +147,6 @@ export const api = {
     form.append('file', file);
     return request<{ id: string; page_count: number }>('/answer-key-drafts', { method: 'POST', form });
   },
-  draftKeyPlaces: (key: string, ids: string[]) =>
-    request<Record<string, { page: number; y: number }>>(`/answer-key-drafts/${enc(key)}/places?${ids.map((id) => `q=${enc(id)}`).join('&')}`),
 
   // ---- 答案 ----
   uploadAnswers: (pid: string, assignmentId: string, files: File[]) => {
@@ -191,6 +199,8 @@ export const api = {
     request<SnapResponse>(`${answer(pid, aid)}/snap`, { method: 'POST', json: body, signal }),
   snapAdjust: (pid: string, aid: string, body: SnapAdjustRequest) =>
     request<SnapResponse>(`${answer(pid, aid)}/snap/adjust`, { method: 'POST', json: body }),
+  snapLetters: (pid: string, aid: string, body: SnapLettersRequest) =>
+    request<Target>(`${answer(pid, aid)}/snap/letters`, { method: 'POST', json: body }),
   createIssue: (pid: string, aid: string, revision: number, body: IssueCreate) =>
     request<AnswerEnvelope>(`${answer(pid, aid)}/issues`, { method: 'POST', revision, json: body }),
   patchIssue: (pid: string, aid: string, revision: number, iid: string, body: IssuePatch) =>
@@ -199,6 +209,8 @@ export const api = {
     request<AnswerEnvelope>(`${answer(pid, aid)}/issues/${enc(iid)}`, { method: 'DELETE', revision }),
   putJudgements: (pid: string, aid: string, revision: number, body: JudgementsPut) =>
     request<AnswerEnvelope>(`${answer(pid, aid)}/judgements`, { method: 'PUT', revision, json: body }),
+  putCorrect: (pid: string, aid: string, revision: number, body: CorrectPut) =>
+    request<AnswerEnvelope>(`${answer(pid, aid)}/correct`, { method: 'PUT', revision, json: body }),
   putComments: (pid: string, aid: string, revision: number, body: CommentsPut) =>
     request<AnswerEnvelope>(`${answer(pid, aid)}/comments`, { method: 'PUT', revision, json: body }),
   putOverall: (pid: string, aid: string, revision: number, body: OverallComment) =>

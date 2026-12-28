@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from .ocr_engine import PRIORITY_PREFETCH, OcrEngine, OcrResult
-from .page_cache import PageCache, get_page_cache
+from .page_cache import ByteLRU, PageCache, get_page_cache
 from .snap import EXCLUDE_PAD, build_row, ink_script, ocr_strip, text_script
 
 DETECTOR_VERSION = "1"
@@ -236,38 +236,57 @@ def _levels(values: Iterable[float], tol: float) -> list[float]:
 # 検出の窓口
 # ======================================================================
 
+Step = Callable[[], None]
+
+
+def _no_step() -> None:
+    pass
+
+
 class LayoutDetector:
     def __init__(self, cache: PageCache | None = None, ocr: OcrEngine | None = None):
         self._cache = cache or get_page_cache()
         self._ocr = ocr or OcrEngine.get()
+        self._layouts = ByteLRU(64, lambda _: 1)        # 見終わったページ。読み取り・枠探し・組版の前と、同じ紙を何度も見る
 
-    def pages(self, pdf: str | Path, doc_key: str | None = None) -> list[PageLayout]:
-        count = self._cache.info(pdf, doc_key).page_count
-        return [analyze_page(self._cache.gray(pdf, n, doc_key=doc_key), n) for n in range(1, count + 1)]
+    def page(self, pdf: str | Path, n: int, doc_key: str | None = None) -> PageLayout:
+        key = (self._cache.document_key(pdf, doc_key), n)
+        hit = self._layouts.get(key)
+        if hit is None:
+            self._layouts.put(key, hit := analyze_page(self._cache.gray(pdf, n, doc_key=doc_key), n))
+        return hit
+
+    def pages(self, pdf: str | Path, doc_key: str | None = None, *, step: Step = _no_step) -> list[PageLayout]:
+        out = []
+        for n in range(1, self._cache.info(pdf, doc_key).page_count + 1):
+            out.append(self.page(pdf, n, doc_key))
+            step()
+        return out
 
     def detect(self, pdf: str | Path, *, question_ids: Sequence[str] | None = None,
-               use_ocr: bool = True, doc_key: str | None = None) -> dict:
-        """全ページの枠を見つける。
+               use_ocr: bool = True, doc_key: str | None = None, step: Step = _no_step, answers: bool = True) -> dict:
+        """全ページの枠を見つける。step は、1ページの線・見出し・小問番号を見終わるたびに呼ぶ（1ページで3回）。
 
+        answers: False なら解答欄を探さない（設問の番号と得点欄だけが要る時。手書きを読まないので速い）。
         question_ids: 課題に登録済みの設問 ID（用紙の順）。渡すと、それに結べた枠だけに question_id を付ける。
         → {"fields": Field[], "page_boxes": Box[][], "page_skew_deg": float[], "warnings": str[]}
         """
         use_ocr = use_ocr and self._ocr.enabled
-        layouts = self.pages(pdf, doc_key)
+        layouts = self.pages(pdf, doc_key, step=step)
         gray = {p.page: self._cache.gray(pdf, p.page, doc_key=doc_key) for p in layouts}
         size = self._cache.info(pdf, doc_key).page_sizes_pt
         inset = {p.page: (INSET_PT / size[p.page - 1][0], INSET_PT / size[p.page - 1][1]) for p in layouts}
 
         name = _name_table(layouts[0]) if layouts else None
         scores = _score_boxes(layouts, gray)
-        special = self._special_boxes(layouts, gray, scores, use_ocr)
+        special = self._special_boxes(layouts, gray, scores, use_ocr, step)
         taken: dict[int, list[Box]] = {p.page: [] for p in layouts}
         for page, box in scores + [(p, b) for p, b, *_ in special]:
             taken[page].append(box)
-        numbers = self._numbers(layouts, gray, taken) if use_ocr else []
+        numbers = self._numbers(layouts, gray, taken, step) if use_ocr else []
         if question_ids:  # 小問を読み落とした大問の番号は、設問の番号ではない
             numbers = [n for n in numbers if n["style"] != "boxed" or n["question_id"] in question_ids]
-        answers = _answer_groups(layouts, taken)
+        groups = _answer_groups(layouts, taken) if answers else []
 
         fields: list[dict] = []
         if name is not None:
@@ -276,10 +295,10 @@ class LayoutDetector:
             fields.append(_field(role, role, page, _inside(box, inset[page]), box, conf, why))
         score_fields = [_field("", "score", p, _inside(b, inset[p]), b, 0.97, []) for p, b in scores]
         answer_fields = [self._answer_field(gray[p], p, box, lines, taken[p], numbers, use_ocr)
-                         for p, box, lines in answers]
-        for p in layouts:
+                         for p, box, lines in groups]
+        for p in layouts if answers else []:
             answer_fields += self._bracket_fields(gray[p.page], p, numbers, answer_fields, use_ocr)
-        for p in layouts:
+        for p in layouts if answers else []:
             answer_fields += [self._grid_field(gray[p.page], p.page, g, use_ocr) for g in p.grids]
         number_fields = [_field("", "number", n["page"], n["box"], None, 0.95 if n["sure"] else 0.4,
                                 [] if n["sure"] else ["weak_candidate"]) for n in numbers]
@@ -315,21 +334,31 @@ class LayoutDetector:
 
     # ---- 課題を作る前に読む ----
 
-    def read_sheet(self, pdf: str | Path) -> dict:
+    def read_sheet(self, pdf: str | Path, progress: Callable[[int, int], None] = lambda done, total: None,
+                   doc_key: str | None = None) -> dict:
         """課題の下書き。用紙の得点欄から、設問の番号と配点を用紙の順に読む。
 
         → {"title": 講座名の欄の印刷, "questions": [{"id", "points"（読めなければ None）}]}。小問番号が読めない所は続き番号にする。
+        progress: 終わった仕事の数と、全部の数。1ページを4つ（線・見出し・小問番号・配点）に数える。
         """
-        found = self.detect(pdf)
+        total, done = self._cache.info(pdf, doc_key).page_count * 4, 0
+        progress(0, total)
+
+        def step() -> None:
+            nonlocal done
+            done += 1
+            progress(done, total)
+        found = self.detect(pdf, step=step, doc_key=doc_key, answers=False)
         toi = set(found["toi"])
         read, points = [], []
         for f in (f for f in found["fields"] if f["role"] == "score"):
             q = f["question_id"]
             read.append(re.sub(r"-(\d+)$", r"-問\1", q) if q in toi else q)
-            points.append(self._points(self._cache.gray(pdf, f["page"]), f["box"]))
+            points.append(self._points(self._cache.gray(pdf, f["page"], doc_key=doc_key), f["box"]))
+            progress(done + f["page"] - 1, total)
         name = next((f["box"] for f in found["fields"] if f["role"] == "name"), None)
         return {
-            "title": self._course_title(pdf, name, found["page_boxes"][0]) if name else "",
+            "title": self._course_title(self._cache.gray(pdf, 1, doc_key=doc_key), name, found["page_boxes"][0]) if name else "",
             "questions": [{"id": q, "points": p} for q, p in zip(_fill_ids(read), points)],
         }
 
@@ -356,21 +385,20 @@ class LayoutDetector:
                 return int(m.group(1))
         return None
 
-    def _course_title(self, pdf: str | Path, table: Box, boxes: list[Box]) -> str:
+    def _course_title(self, gray: np.ndarray, table: Box, boxes: list[Box]) -> str:
         """氏名の表のいちばん上の、いちばん広い欄。ほかの行（氏名など）は読まない。"""
         cells = [b for b in boxes if _contains(table, b, 0.01) and b[3] - b[1] < 0.05]
         if not cells:
             return ""
         top = min(b[1] for b in cells)
         b = max((b for b in cells if b[1] <= top + 0.006), key=lambda b: b[2] - b[0])
-        gray = self._cache.gray(pdf, 1)
         H, W = gray.shape
         return self._read(gray[int(b[1] * H) + 5:int(b[3] * H) - 5, int(b[0] * W) + 5:int(b[2] * W) - 5]).strip()
 
     # ---- 見出しのある箱 ----
 
     def _special_boxes(self, layouts: list[PageLayout], gray: dict[int, np.ndarray],
-                       scores: list[tuple[int, Box]], use_ocr: bool) -> list[tuple[int, Box, str, float, list[str]]]:
+                       scores: list[tuple[int, Box]], use_ocr: bool, step: Step = _no_step) -> list[tuple[int, Box, str, float, list[str]]]:
         """総得点欄・添削者欄・講評欄・一言欄。箱の上端 20pt の見出しを読む。"""
         found: list[tuple[int, Box, str, float, list[str]]] = []
         for p in layouts:
@@ -383,6 +411,7 @@ class LayoutDetector:
                     role = next((r for r, pat in _HEADINGS if pat.search(text)), None)
                     if role:
                         found.append((p.page, b, role, 0.95, []))
+            step()
         if use_ocr:
             out = []
             for role in SINGLE_ROLES:
@@ -420,7 +449,7 @@ class LayoutDetector:
     # ---- 小問番号 ----
 
     def _numbers(self, layouts: list[PageLayout], gray: dict[int, np.ndarray],
-                 taken: dict[int, list[Box]]) -> list[dict]:
+                 taken: dict[int, list[Box]], step: Step = _no_step) -> list[dict]:
         """左の列の印刷から「(1)」「問1」「1」を読む。大問は四角で囲んだ数字。"""
         found = []
         for p in layouts:
@@ -475,6 +504,7 @@ class LayoutDetector:
                     c = min(c, a + _number_width(got, style, sub.shape[1] + 16) - 8)
                 found.append({"page": p.page, "box": [a / W, b / H, c / W, d / H], "value": value,
                               "style": style, "sure": False})
+            step()
         # かっこ・「問」が付き、x が答案全体でそろう物だけを確実とする
         for style in ("paren", "toi"):
             same = [n for n in found if n["style"] == style]
@@ -1257,13 +1287,16 @@ def align_boxes(source: Sequence[Box], target: Sequence[Box], size_pt: tuple[flo
                     and max(abs(p - q) for p, q in zip(m, d)) <= 0.06):
                 pairs.append((m, d))
     # スキャンの外で押された角の印などは、中身がずれても動かない。ほかに2組以上あれば外す
-    moving = [(m, d) for m, d in pairs if (abs(np.subtract(m, d)) * scale).max() >= 0.6]
+    # 動いていない相手がある箱は、動いた組に数えない。同じ高さの行が並ぶ表では、1行ずれた組が正しい組より多く残ってしまう
+    still = [(m, d) for m, d in pairs if (abs(np.subtract(m, d)) * scale).max() < 0.6]
+    settled = {tuple(m) for m, _ in still}, {tuple(d) for _, d in still}
+    moving = [(m, d) for m, d in pairs if tuple(m) not in settled[0] and tuple(d) not in settled[1]]
     if len(moving) >= 2:
         got = _best_fit(moving, scale, tolerance_pt)
-        still = _best_fit(pairs, scale, tolerance_pt)
-        if len(got[1]) >= 2 and len(got[1]) + 1 >= len(still[1]) - (len(pairs) - len(moving)):
+        whole = _best_fit(pairs, scale, tolerance_pt)
+        if len(got[1]) >= 2 and len(got[1]) + 1 >= len(whole[1]) - len(still):
             return got
-        return still
+        return whole
     return _best_fit(pairs, scale, tolerance_pt)
 
 

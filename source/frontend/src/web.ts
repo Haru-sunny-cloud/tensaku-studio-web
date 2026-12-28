@@ -11,10 +11,17 @@ let count = 0;
 const waiting = new Map<number, (r: Reply) => void>();
 const sources = new Map<string, Set<LocalEvents>>();
 let health: Reply | null = null;
+/** 用紙の読み取りの進み（%）。作業役が読みながら送ってくる */
+let sheet = { ticket: '', done: 0 };
 
 async function ask(method: string, url: string, headers: [string, string][], body: ArrayBuffer | null): Promise<Reply> {
   const isHealth = method === 'GET' && url === '/api/v1/health';
   if (isHealth && health) return health;       // 組版などで手がふさがっている間も、止まったとはみなさない
+  if (url.startsWith('/api/v1/read-sheet/progress?')) {        // 作業役は読む仕事で手がふさがり、尋ねても返事が遅れる
+    const known = new URLSearchParams(url.split('?')[1]).get('ticket') === sheet.ticket;
+    const body = new TextEncoder().encode(JSON.stringify(known ? { done: sheet.done, total: 100 } : { done: null, total: null }));
+    return { status: 200, headers: [['content-type', 'application/json']], body };
+  }
   const id = ++count;
   const reply = await new Promise<Reply>((done) => {
     waiting.set(id, done);
@@ -67,7 +74,8 @@ function screen() {
   const status = root.querySelector('p')!;
   const bar = root.querySelector('i')!;
   return {
-    step(n: number) { status.textContent = STEPS[n] ?? ''; bar.style.width = `${[8, 35, 80][n] ?? 100}%`; },
+    /** share は、受け取る部品のうち届いた分（0〜1）。棒の8割をこれで進める */
+    step(n: number, share = 0) { status.textContent = STEPS[n] ?? ''; bar.style.width = `${Math.max(4, Math.round(share * 80))}%`; },
     stop(title: string, text: string, detail = '') {
       status.textContent = title;
       bar.parentElement!.remove();
@@ -121,15 +129,20 @@ export async function bootWeb(): Promise<boolean> {
     navigator.serviceWorker.startMessages();
     void navigator.storage?.persist?.();
 
-    // 組版の係は、裏で用意する。先に頼まれた分は、用意ができてから渡す
-    const builder = worker('build', (data) => { if (data.type === 'built') ui.postMessage(data, data.zip ? [data.zip.buffer] : []); });
+    // 組版の係は、画面の係が部品を受け取り終えてから、裏で用意する（同じ物を2回受け取らず、控えを使う）。先に頼まれた分は、用意ができてから渡す
+    let hire = () => {};
+    const builder = new Promise<void>((go) => { hire = go; })
+      .then(() => worker('build', (data) => { if (data.type === 'built') ui.postMessage(data, data.zip ? [data.zip.buffer] : []); }));
     builder.catch(() => {});
     ui = await worker('ui', (data) => {
-      if (data.type === 'progress') view.step(data.step);
+      if (data.type === 'progress') { view.step(data.step, data.share); if (data.step === 2) hire(); }
       else if (data.type === 'response') { waiting.get(data.id)?.(data); waiting.delete(data.id); if (data.detail) console.error(data.detail); }
+      else if (data.type === 'sheet') sheet = data;
       else if (data.type === 'event') sources.get(data.project)?.forEach((s) => s.onmessage?.({ data: data.data }));
       else if (data.type === 'build') builder.then((w) => w.postMessage(data, [data.pdf.buffer]), () => ui.postMessage({ type: 'built', id: data.id, zip: null }));
     });
+    // 開いた直後は問い合わせが重なって返事が遅れる。生きていることを先に控え、切れたとみなさない
+    await ask('GET', '/api/v1/health', [], null);
   } catch (e) {
     view.stop('開けませんでした。', '通信を確かめて、読み込み直してください。', String((e as Error)?.message ?? e));
     return false;

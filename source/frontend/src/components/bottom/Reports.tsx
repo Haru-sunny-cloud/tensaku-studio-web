@@ -7,7 +7,7 @@ import { focusField, focusName, namedMissing } from '../../lib/focusCheck';
 import type { AnswerEnvelope, Check, Project } from '../../types/contract';
 import { Input, Notice, cx } from '../../ui';
 
-const ROW = 'flex w-full cursor-pointer gap-2 rounded-lg p-2 text-left hover:bg-(--t3-hover)';
+const ROW = 'flex w-full cursor-pointer gap-2 rounded-lg p-2 text-left hover:bg-(--t3-row-hover)';
 const MUTED = 'text-(--t3-muted-on-gray)';
 
 /** 「直す」の印。赤は使わない */
@@ -44,7 +44,7 @@ function resolveCheck(check: Check, project: Project | null, env: AnswerEnvelope
   if (questionId) parts.push(questionName(assignment.questions.find((q) => q.id === questionId), questionId));
   if (issue) {
     parts.push(markOf(env.score, issue) || '（記号なし）');
-    parts.push(issue.target.text ? `“${issue.target.text}”` : issue.target.type === 'field' ? '欄全体' : '');
+    parts.push(issue.target.text ? `“${issue.target.text}”` : issue.target.type === 'field' ? '答案全体' : '');
   } else if (field) parts.push(fieldName(field, null));
   if (field && !issue) parts.push(`${field.page}ページ`);
   return { check: { ...check, where }, label: parts.filter(Boolean).join(' '), message };

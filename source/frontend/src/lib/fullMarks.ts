@@ -4,8 +4,8 @@ import type { Question, Score } from '../types/contract';
 export const FULL_MARK = '正しく書けています。';
 
 /**
- * 満点で、短評がまだ空の設問。採点の残る設問・書きかけの指摘がある設問は、満点と決まっていないので入れない。
- * bodyOf は、書きかけを含むいまの短評。unsettled は、まだ保存していない指摘のある設問。
+ * 満点で、短評がまだ空の設問。採点の残る設問・書きかけの指摘がある設問・まだ「正しい」としていない減点の設問は、満点と決まっていないので入れない。
+ * bodyOf は、書きかけを含むいまの短評。unsettled は、まだ保存していない指摘のある設問と、まだ採点していない減点の設問。
  */
 export function fullMarkQuestions(
   questions: Question[], score: Score | null | undefined,

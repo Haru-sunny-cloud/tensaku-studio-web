@@ -32,6 +32,19 @@ describe('紙の赤入れの新しさ', () => {
     const f = freshness(ink([issue('a')]), answer(issue('a', 3), issue('b')), none);
     expect(f.placed.size).toBe(0);
   });
+  it('今の内容で組んだ紙なら、下線が重なって紙では1本にまとまっていても、文は薄くしない', () => {
+    const merged = ink([issue('a', 0), issue('b', 1)]);
+    const now = answer(issue('a', 0.5), issue('b', 1));
+    expect([...freshness(merged, now, none).written]).toEqual(['b']);
+    expect([...freshness(merged, now, none, true).written]).toEqual(['a', 'b']);
+    expect([...freshness(merged, now, none, true).placed]).toEqual(['b']);        // 線は、自分の引いた所に出す
+    expect(freshness(merged, now, () => text('書きかけ'), true).written.size).toBe(0);
+  });
+  it('刷らない控え（語句・手で動かした印）だけの違いは、古いとみなさない', () => {
+    const b = issue('a');
+    b.target = { ...b.target, text: '別の読み', text_source: 'manual', spans: b.target.spans.map((s) => ({ ...s, manual: true })) };
+    expect([...freshness(ink([issue('a')]), answer(b), none).written]).toEqual(['a']);
+  });
   it('同じ語に並ぶ指摘は、1つでも動いたら全部を描き直す', () => {
     const f = freshness(ink([issue('a'), issue('b'), issue('c')], ['a', 'b']), answer(issue('a'), issue('b', 3), issue('c')), none);
     expect([...f.placed]).toEqual(['c']);

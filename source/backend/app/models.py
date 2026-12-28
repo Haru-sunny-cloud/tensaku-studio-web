@@ -128,6 +128,7 @@ class Answer(Model):
     updated_at: str
     legacy: Legacy
     nudges: list[Nudge] = []            # 人がつかんで動かした赤入れ
+    correct: list[str] = []             # 人が「正しい」（○）とした減点の設問の番号
 
 class Nudge(Model):
     kind: Literal["mark", "text", "rest"]     # 記号と点・その問の説明・別の空きへ続いた説明
@@ -304,6 +305,7 @@ class Where(Model):
     issue_id: str | None
     field_id: str | None
     focus_key: FocusKey | None = None       # カーソルを入れる入力欄（枠にも指摘にも結ばれない物と、指摘の空いている欄）
+    other_issue_id: str | None = None       # 下線が重なっている、もう1つの指摘
 
 class Check(Model):
     code: str
@@ -319,6 +321,8 @@ class AnswerEnvelope(Model):
     checks: list[Check]
     can_undo: bool
     can_redo: bool
+    undo_revision: int | None = None    # ⌘Z で戻る変更を保存する前の、答案の版。書きかけと、どちらが後かを比べる
+    redo_revision: int | None = None    # ⇧⌘Z でやり直す変更を、元に戻した時の版
 
 class ApiError(Model):
     code: str
@@ -365,6 +369,7 @@ class QuestionInput(Model):
     deduction_cap: int | None
     sections: list[SectionInput]
     items: list[RubricItemInput]
+    was: str | None = None      # 保存してある設問の番号。番号だけを変えた時に、付けた物を引き継ぐ。省くと、同じ番号の設問とみなす
 
 class SectionInput(Model):
     id: str
@@ -376,6 +381,7 @@ class RubricItemInput(Model):
     label: str
     points: int
     section_id: str | None
+    was: str | None = None      # 保存してある項目の番号
 
 class AssignmentPatch(Model):
     course: str | None = None
@@ -457,6 +463,15 @@ class SnapAdjustRequest(Model):
     spans: list[AdjustSpan]
     snap_to_ink: bool
 
+class LetterSpan(Model):
+    line: int
+    chars: CharRange
+
+class SnapLettersRequest(Model):
+    issue_id: str
+    field_id: str
+    spans: list[LetterSpan]
+
 class TextCandidate(Model):
     text: str
     source: TextSource
@@ -497,10 +512,16 @@ class LineUnits(Model):
     units: list[XRange]
     atoms: list[XRange]
 
+class RowExtent(Model):
+    field_id: str
+    line: int
+    x: XRange
+
 class PageUnits(Model):
     page: int
     ocr_pending: bool
     lines: list[LineUnits]
+    extents: list[RowExtent] = []
 
 # ---- 指摘・採点・文 ----
 
@@ -534,6 +555,11 @@ class JudgementInput(Model):
 class JudgementsPut(Model):
     judgements: list[JudgementInput]
 
+class CorrectPut(Model):
+    question_ids: list[str]
+    on: bool
+    carried: bool = False       # 前の版がブラウザに覚えていた ○ の引き継ぎ。元に戻す対象にせず、答案の版も変えない
+
 class CommentInput(Model):
     question_id: str
     title: str
@@ -563,11 +589,25 @@ class MarkBox(Model):
     page: int
     box: Box
 
+class NextPageRun(Model):
+    field_id: str
+    line: int
+    start: int
+    y0: float
+    y1: float
+    edges: list[float]
+
 class NextPageAnswer(Model):
     question_id: str
     page: int
     title: Box
     answer: Box | None
+    runs: list[NextPageRun] = []
+
+class NextPageTotal(Model):
+    page: int
+    box: Box
+    paper: str
 
 class ReadLine(Model):
     field_id: str
@@ -588,6 +628,7 @@ class Build(Model):
     marks: dict[str, str]
     mark_boxes: list[MarkBox]
     next_page: list[NextPageAnswer] = []
+    next_total: NextPageTotal | None = None
     error: ApiError | None
     created_at: str
     finished_at: str | None

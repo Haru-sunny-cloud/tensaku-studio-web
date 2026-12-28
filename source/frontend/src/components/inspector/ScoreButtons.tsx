@@ -1,12 +1,14 @@
 /**
  * 区分ごとの点の行。点を押すと、その行の区分（加点・一致では項目）も一緒に決まる。どれも deduction（失点）で送る。
- * 点のボタンと数字キーは、どちらも下の pickPoint を通る。
+ * ボタンと数字キーの数は、減点の設問では「引く点」、○×・加点の設問では「取れた点」（紙の得点欄のボタンと同じ。0＝0点）。どちらも下の pickNumber を通る。
  */
 import { useRef, useState } from 'react';
 import { create } from 'zustand';
 import { keyOf, useCurrent, useStudio } from '../../store/studioStore';
+import { useShown } from '../../lib/heldMarks';
 import { assignmentOf, deductionLimit, markOf } from '../../lib/labels';
 import { initialSection, rememberSection } from '../../lib/sectionMemory';
+import { deductionFor, earnedWith, isBlank, printedPoints, settledItems } from '../../lib/paperScore';
 import type { Answer, Assignment, Issue, IssueCategory, IssueKind, IssuePatch, Question, Score } from '../../types/contract';
 import type { PendingIssue } from '../../store/studioStore';
 import { Input, PointButton, cx } from '../../ui';
@@ -24,14 +26,9 @@ export interface PointRow {
   sectionId: string | null;
 }
 
-const isBlankQuestion = (question: Question, answer: Answer) => {
-  const own = answer.fields.filter((f) => f.role === 'answer' && !f.deleted && f.question_id === question.id);
-  return own.length > 0 && own.every((f) => f.content === '空欄');
-};
-
 export function pointRows(question: Question, answer: Answer, itemId: string | null, sectionId: string | null): PointRow[] {
   // 丸ごと白紙の設問は、サーバーが満点を引く
-  if (isBlankQuestion(question, answer)) {
+  if (isBlank(question, answer)) {
     return [{ id: 'blank', label: '白紙', max: question.max_points, whole: true, itemId: question.items[0]?.id ?? null, sectionId: null }];
   }
   if (question.method !== '減点') {
@@ -96,6 +93,14 @@ interface Open {
 export const pointOf = (pending: PendingIssue | null, issue: Issue | null): number | null =>
   (pending ? (pending.chosen || pending.saving || pending.auto ? pending.deduction : null) : issue?.deduction ?? null);
 
+/** ほかの指摘か判定で、点がもう決まっている項目。まだ保存していない物も数える */
+function settledNow(pid: string, answer: Answer, question: Question, id: string): Map<string, number> {
+  const s = useStudio.getState();
+  const key = keyOf(pid, answer.id);
+  const waiting = (s.unsavedDrafts[key] ?? []).flatMap((d) => (d.deduction === null ? [] : [{ id: d.id, item_id: d.item_id, deduction: d.deduction }]));
+  return settledItems(question, answer, id, (itemId) => s.judgementDrafts[`${key}/${itemId}`], waiting);
+}
+
 /** いま数字キーで点が付く行 */
 export function currentRow(pid: string, answer: Answer, question: Question, rows: PointRow[], id: string,
   now: { itemId: string | null; sectionId: string | null; decided: boolean; fieldId: string }): PointRow | null {
@@ -108,8 +113,8 @@ export function currentRow(pid: string, answer: Answer, question: Question, rows
   }
   if (question.method !== '減点') {
     // まだ点の付いていない項目から
-    const used = new Set(answer.issues.map((i) => i.item_id));
-    return rows.find((r) => !used.has(r.itemId)) ?? rows[0] ?? null;
+    const settled = settledNow(pid, answer, question, id);
+    return rows.find((r) => !settled.has(r.itemId!)) ?? rows[0] ?? null;
   }
   const field = answer.fields.find((f) => f.id === now.fieldId);
   return by(lastUsed()[lastKey(pid, answer, question.id)]) ?? by(initialSection(pid, answer, question, field)) ?? rows[0] ?? null;
@@ -158,7 +163,45 @@ export function moveRow(delta: 1 | -1) {
 const askFocus = () =>
   useStudio.setState((s) => ({ focusRequest: { target: 'corrected', nonce: s.focusRequest.nonce + 1 } }));
 
-/** 点を付ける。区分（項目）と点を、1回でまとめて送る。上限を超える点は付けず、理由を出す */
+/** ○×・加点の行を、取れた点で付けるか */
+const isEarned = (q: Question) => q.method !== '減点';
+
+/** ボタンか数字キーの数で点を付ける */
+export function pickNumber(row: PointRow, n: number) {
+  const open = openFinding();
+  if (!open) return;
+  const { answer, question, id } = open;
+  const item = question.items.find((i) => i.id === row.itemId);
+  if (!isEarned(question) || !item) { pickPoint(row, n); return; }
+  if (row.id === 'blank') {
+    if (n) notify(id, '白紙とみなしているので0点です');
+    else pickPoint(row, row.max);
+    return;
+  }
+  if (n > row.max) { notify(id, `${row.label}は${row.max}点までです`); return; }
+  if (row.whole && n > 0 && n < row.max) { notify(id, `${row.label}は0点か${row.max}点です`); return; }
+  const lost = deductionFor(question, item, answer, id, n);
+  if (lost === null) notify(id, `ほかの指摘でも引いているので、${earnedWith(question, item, answer, id, 0)}点までです`);
+  else pickPoint(row, lost);
+}
+
+/**
+ * 数字キーで点を付ける。項目が2つ以上ある設問で、人が選んでいない行の、もう付いている点は書き換えない。
+ * 何も選ばずに付くのは、まだ点のない項目か、この指摘で付けた項目だけ。
+ */
+export function pickByKey(n: number) {
+  const open = openFinding();
+  if (!open?.row) return;
+  if (asksRow(open, n)) notify(open.id, `「${open.row.label}」はもう点が付いています。付ける行の点を押します`);
+  else pickNumber(open.row, n);
+}
+export function asksRow({ pid, answer, question, pending, issue, id, rows, row }: Open, earned: number): boolean {
+  if (!row?.itemId || !isEarned(question) || rows.length < 2 || issue || pending?.chosen || usePointKeys.getState().chosen?.issueId === id) return false;
+  const now = settledNow(pid, answer, question, id).get(row.itemId);
+  return now !== undefined && now !== earned;
+}
+
+/** 点を付ける。区分（項目）と失点を、1回でまとめて送る。上限を超える点は付けず、理由を出す */
 export function pickPoint(row: PointRow, points: number) {
   const open = openFinding();
   if (!open) return;
@@ -276,6 +319,7 @@ export function ScoreButtons({ issueId, question, kind, deduction, itemId, secti
   itemId: string | null; sectionId: string | null; fieldId: string;
 }) {
   const { project, answer, score } = useCurrent();
+  const { score: shown } = useShown();
   usePointKeys((s) => s.chosen);
   const unlock = useStudio((s) => s.unlockKeys);
   const [typed, setTyped] = useState<Record<string, string>>({});
@@ -292,13 +336,38 @@ export function ScoreButtons({ issueId, question, kind, deduction, itemId, secti
   const reason = decided ? capReason(question, answer, score, issueId, itemId, sectionId) : null;
   const sharing = item ? answer.issues.filter((i) => i.item_id === item.id && i.id !== issueId) : [];
 
+  const earning = isEarned(question);
+  /** その行の、いま付いている数（引く点か、取れた点）。まだなら null */
+  const setNumber = (row: PointRow): number | null => {
+    if (!decided) return null;
+    if (!earning) return isSet(row) ? deduction : null;
+    if (row.id === 'blank') return 0;
+    const own = question.items.find((i) => i.id === row.itemId);
+    return own && own.id === itemId ? earnedWith(question, own, answer, issueId, deduction) : null;
+  };
+  /** 0（減点は、上の「減点なし」）から小さい順に 10 まで。10点を超える分は、その後ろに置く（取れた点は満点と「ほか」、減点は「ほか」）。配点が違っても、小さい点の場所は同じ */
+  const numbers = (row: PointRow): number[] => {
+    if (row.id === 'blank') return [earning ? 0 : row.max];
+    if (!earning) return Array.from({ length: Math.min(BUTTONS, row.max) }, (_, i) => i + 1);
+    if (row.whole) return [0, row.max];
+    return [...Array.from({ length: Math.min(BUTTONS, row.max) + 1 }, (_, i) => i), ...(row.max > BUTTONS ? [row.max] : [])];
+  };
+
   return (
-    <div role="group" aria-label="点" style={{ marginTop: 12 }}>
+    <div role="group" aria-label={earning ? '取れた点' : '点'} style={{ marginTop: 12 }}>
+      {/* いちばん上に置く。配点で点のボタンの段の数が変わっても、場所が動かない */}
+      {rows.length > 0 && !earning && (
+        <div style={{ display: 'grid', gridTemplateColumns: isItemRow(rows[0]) ? '1fr' : '60px 1fr', gap: isItemRow(rows[0]) ? 0 : 8, marginTop: 6 }}>
+          {!isItemRow(rows[0]) && <span />}
+          <span><PointButton points={0} selected={none} disabled={rows[0].id === 'blank'} onClick={() => now && pickPoint(now, 0)} /></span>
+        </div>
+      )}
       {rows.map((row) => {
         const stacked = isItemRow(row);
-        const points = row.whole ? [row.max] : Array.from({ length: Math.min(BUTTONS, row.max) }, (_, i) => i + 1);
+        const points = numbers(row);
+        const set = setNumber(row);
         const current = row === now && rows.length > 1;
-        const over = isSet(row) && deduction! > BUTTONS && !row.whole;
+        const over = set !== null && !points.includes(set) && !row.whole;
         return (
           <div key={row.id} style={{ display: 'grid', gridTemplateColumns: stacked ? '1fr' : '60px 1fr', alignItems: 'start', gap: stacked ? 0 : 8, marginTop: 6 }}>
             <button type="button" aria-pressed={rows.length > 1 ? current : undefined} title={row.label}
@@ -312,13 +381,13 @@ export function ScoreButtons({ issueId, question, kind, deduction, itemId, secti
             </button>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
               {points.map((n) => (
-                <PointButton key={n} points={n} selected={isSet(row) && deduction === n} aria-label={`${row.label} ${n}点引く`}
-                  onClick={() => pickPoint(row, n)} />
+                <PointButton key={n} points={n} label={earning ? `${n}` : row.id === 'blank' ? `＋0/${n}` : undefined} selected={set === n} aria-label={`${row.label} ${n}点${earning ? '' : '引く'}`}
+                  onClick={() => pickNumber(row, n)} />
               ))}
               {!row.whole && row.max > BUTTONS && (
-                <Input inputMode="numeric" aria-label={`${row.label}で引くほかの点（${row.max}点まで）`} title={`${row.max}点まで`} placeholder="ほか"
+                <Input inputMode="numeric" aria-label={`${row.label}で${earning ? '取れた' : '引く'}ほかの点（${row.max}点まで）`} title={`${row.max}点まで`} placeholder="ほか"
                   className={cx('t3-num t3-other', over && 'is-on')} style={{ width: 56, height: 28, padding: '0 8px' }}
-                  value={typed[row.id] ?? (over ? String(deduction) : '')}
+                  value={typed[row.id] ?? (over ? String(set) : '')}
                   onChange={(e) => setTyped({ ...typed, [row.id]: e.target.value.normalize('NFKC').replace(/\D/g, '') })}
                   onBlur={(e) => {
                     // Enter を押さずに欄を離れても、書いた数を捨てない。移った先の欄はそのままにする
@@ -326,8 +395,8 @@ export function ScoreButtons({ issueId, question, kind, deduction, itemId, secti
                     const to = e.relatedTarget as HTMLElement | null;
                     setTyped({});
                     if (entered.current) { entered.current = false; return; }
-                    if (!(n > 0) || (over && n === deduction)) return;
-                    pickPoint(row, n);
+                    if (!(n > 0) || n === set) return;
+                    pickNumber(row, n);
                     if (to) requestAnimationFrame(() => { if (to.isConnected) to.focus(); });
                   }}
                   onKeyDown={(e) => {
@@ -335,22 +404,16 @@ export function ScoreButtons({ issueId, question, kind, deduction, itemId, secti
                     e.preventDefault();
                     const n = Number(typed[row.id]);
                     // 上限を超えた数は点にならず欄に残るので、次に欄を離れた時に決め直せるようにする
-                    if (n > 0) { entered.current = n <= row.max; pickPoint(row, n); }
+                    if (n > 0) { entered.current = n <= row.max; pickNumber(row, n); }
                   }} />
               )}
             </div>
           </div>
         );
       })}
-      {rows.length > 0 && (
-        <div style={{ display: 'grid', gridTemplateColumns: isItemRow(rows[0]) ? '1fr' : '60px 1fr', gap: isItemRow(rows[0]) ? 0 : 8, marginTop: 6 }}>
-          {!isItemRow(rows[0]) && <span />}
-          <span><PointButton points={0} selected={none} disabled={rows[0].id === 'blank'} onClick={() => now && pickPoint(now, 0)} /></span>
-        </div>
-      )}
       {rows.length === 0 && <p style={NOTE}>この設問には基準の項目がありません。左の一覧の「…」から、設問と配点を直してください。</p>}
       {reason && <p role="status" style={NOTE}>{reason}</p>}
-      {sharing.length > 0 && <p style={NOTE}>{sameItemNote(score, sharing)}</p>}
+      {sharing.length > 0 && <p style={NOTE}>{sameItemNote(shown, sharing)}</p>}
       {question.method === '減点' && item && decided && !none && deduction !== item.points && deduction! <= deductionLimit(question, itemId, sectionId) && (
         <p style={NOTE}>基準では {'\u2212'}{item.points} です。{'\u2212'}{deduction} は裁量として記録します。</p>
       )}

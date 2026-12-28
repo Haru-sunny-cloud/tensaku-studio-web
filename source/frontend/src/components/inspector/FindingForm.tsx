@@ -6,17 +6,20 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Check as Tick, Ellipsis, X } from 'lucide-react';
 import { keyOf, useCurrent, useStudio } from '../../store/studioStore';
-import { questionName } from '../../lib/labels';
-import { questionPoints } from '../../lib/paperScore';
+import { useShown } from '../../lib/heldMarks';
+import { turnWhole } from '../../store/wholeField';
+import { useBuilding } from '../../lib/liveBuild';
+import { markOf, pointsOf, questionName } from '../../lib/labels';
+import { printedPoints, questionPoints } from '../../lib/paperScore';
 import { readableCheck } from '../../lib/buildError';
 import { blankTexts } from '../../lib/missingText';
 import type { Check, IssueKind, IssueText, Target } from '../../types/contract';
 import { Button, FloatingCard, IconButton, Input, Menu, Select } from '../../ui';
 import { FindingText } from './FindingText';
-import { ScoreButtons, notify, openFinding, pointOf, usePointKeys, whenDigitReleased } from './ScoreButtons';
+import { ScoreButtons, asksRow, notify, openFinding, pointOf, usePointKeys, whenDigitReleased } from './ScoreButtons';
 
 /** 専用の表示がある警告（未入力は下端の状態、位置の確認は対象の下に出す） */
-const SHOWN_ELSEWHERE = ['ISSUE_TEXT_MISSING', 'POSITION_CHECK_REQUIRED'];
+const SHOWN_ELSEWHERE = ['ISSUE_TEXT_MISSING', 'POSITION_CHECK_REQUIRED', 'SPAN_OVERLAP'];
 
 const LABEL: CSSProperties = { display: 'block', margin: '14px 0 6px', color: 'var(--t3-muted)', fontSize: 12, lineHeight: '16px', fontWeight: 500 };
 const SMALL: CSSProperties = { fontSize: 12, lineHeight: '18px' };
@@ -51,7 +54,7 @@ export function toggleKind(kind: 'うっかり' | '判読できない') {
   const points = pointOf(pending, issue);
   notify(id, null);
   // 点を引かない指摘は「判読できない」か「減点なし」だけなので、ほかへ変えると1点から付け直す
-  if (points === 0 && next !== '判読できない') notify(id, '\u22121 にしました。点を選び直せます');
+  if (points === 0 && next !== '判読できない') notify(id, `${open.question.method === '減点' ? '\u22121 ' : '1点落とした形'}にしました。点を選び直せます`);
   if (!pending) {
     s.setKind(next);
     return;
@@ -59,6 +62,11 @@ export function toggleKind(kind: 'うっかり' | '判読できない') {
   if (next === '判読できない' && points === null) {
     // 点を選ばなければ、引かずに残す
     if (!row) return;
+    // 引かずに残すと、その項目は満点になる。もう付いている点は変えない
+    if (asksRow(open, row.max)) {
+      notify(id, `「${row.label}」はもう点が付いています。付ける行を選びます`);
+      return;
+    }
     useStudio.setState({ pending: { ...pending, kind: next, deduction: 0, item_id: row.itemId, section_id: row.sectionId } });
     s.createIssue();
     return;
@@ -67,6 +75,24 @@ export function toggleKind(kind: 'うっかり' | '判読できない') {
 }
 
 let handledNonce = 0;
+const LINK = { padding: 0, border: 0, background: 'none', color: 'var(--t3-warn)', font: 'inherit', textDecoration: 'underline', textUnderlineOffset: 2, cursor: 'pointer' } as const;
+
+/** 保存はできたのに紙や返却PDF に出せない時の、続きの一言。押すと直す所へ移る */
+function useNotPrinted(id: string): ReactNode {
+  const { env, answer, score, key } = useShown();
+  const failed = useStudio((s) => !!s.buildError[key] || s.builds[key]?.current?.status === 'failed');
+  const { selectIssue, toggleBottom } = useStudio.getState();
+  const overlap = env?.checks.find(({ code, where: w }) => code === 'SPAN_OVERLAP' && (w.issue_id === id || w.other_issue_id === id));
+  if (overlap) {
+    const { issue_id, other_issue_id } = overlap.where;
+    const other = answer!.issues.find((i) => i.id === (issue_id === id ? other_issue_id : issue_id));
+    if (other) {
+      return <button type="button" style={LINK} title={overlap.fix} onClick={() => selectIssue(other.id)}>{markOf(score, other) || 'ほかの指摘'}と下線が重複</button>;
+    }
+  }
+  return failed && <button type="button" style={LINK} onClick={() => toggleBottom(true, 'stops')}>紙に反映できません</button>;
+}
+
 /** 「くわしく書く」を開いていた指摘。列へ移っても、書きかけの欄が閉じないようにする */
 let openedMore: string | null = null;
 
@@ -87,7 +113,7 @@ export function FindingForm() {
 }
 
 function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boolean }) {
-  const { answer, assignment, score, key } = useCurrent();
+  const { answer, assignment, score, key } = useShown();
   const pending = useStudio((s) => s.pending);
   const issue = answer?.issues.find((i) => i.id === id) ?? null;
   const focusRequest = useStudio((s) => s.focusRequest);
@@ -110,10 +136,14 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
   const title = questionName(question, question.id);
   const kind: IssueKind = pending?.kind ?? kindDraft ?? issue!.kind;
   const target = pending?.target ?? issue!.target;
-  const targetName = target.text || (target.type === 'field' ? '欄全体' : '');
+  const targetName = target.text || (target.type === 'field' ? '答案全体' : '');
+  const field = answer!.fields.find((f) => f.id === target.field_id);
   const deduction = pointOf(pending, issue);
   const itemId = pending ? pending.item_id : issue!.item_id;
   const sectionId = pending ? pending.section_id : issue!.section_id;
+  /** 紙に刷られるのと同じ記号と点 */
+  const mark = issue ? markOf(score, issue) : '';
+  const printed = deduction === null ? '' : (!pending && issue && pointsOf(score, issue)) || printedPoints(question, answer!, { id, item_id: itemId, kind, deduction });
   const normal = kind === '通常';
   const careless = kind === 'うっかり';
   const unreadable = kind === '判読できない';
@@ -139,8 +169,11 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
   /** 警告の頭に付く「問1（ア）: 」は、カードの見出しと同じなので省く */
   const withoutName = (m: string) => (m.startsWith(title) ? m.replace(/^[^:]*: /, '') : m);
 
+  const building = useBuilding();
+  const notPrinted = useNotPrinted(id);
+
   const status = (): ReactNode => {
-    if (retargeting) return '新しい範囲をなぞってください';
+    if (retargeting) return '新しい範囲をなぞる';
     if (notice) return notice;
     if (guarded) return '変えるときは点を押します';
     if (deduction === null) return '点がまだです';
@@ -148,7 +181,7 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
     if (offline && unsent) return '未保存・つながったら保存します';
     if (missing) return `${missing}がまだです`;
     if (unsent) return failed && !inflight ? '保存できませんでした' : '';
-    return inflight ? '' : <><Tick aria-hidden style={{ width: 14, height: 14, strokeWidth: 2 }} />保存しました</>;
+    return inflight ? '' : <><Tick aria-hidden style={{ width: 14, height: 14, strokeWidth: 2 }} /><span>保存しました{notPrinted ? <>・{notPrinted}</> : building && '・紙に反映中'}</span></>;
   };
 
   const unsure = pending?.snap.confidence === 'low';
@@ -167,6 +200,7 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
       footer={<>
         <span role="status" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>{status()}</span>
         <span style={{ flex: 1 }} />
+        {retargeting && field && target.type === 'spans' && <Button size="small" style={{ fontSize: 12 }} onClick={() => turnWhole(field)}>答案全体にする</Button>}
         <IconButton label="ほかの操作" aria-haspopup="menu" aria-expanded={!!menuAt} on={!!menuAt}
           onClick={(e) => setMenuAt(menuAt ? null : e.currentTarget)}><Ellipsis aria-hidden /></IconButton>
         {menuAt && (
@@ -183,7 +217,9 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
       </>}>
       <div style={{ padding: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, height: 28, margin: '-4px -4px 0 0' }}>
-          <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>{title}</span>
+          <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
+            {title}{mark}{printed && <span className="t3-num" style={{ fontWeight: 400 }}>　{printed}</span>}
+          </span>
           <span className="t3-num" style={{ marginRight: 4, color: 'var(--t3-muted)', fontSize: 12, lineHeight: '16px' }}>{questionPoints(score, question)}</span>
           <IconButton label="閉じる" shortcut="Esc" onClick={() => actions.leaveFinding()}><X aria-hidden /></IconButton>
         </div>
@@ -202,8 +238,10 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
           </div>
         )}
 
+        <div className="t3-finding-body">
         <ScoreButtons issueId={id} question={question} kind={kind} deduction={deduction} itemId={itemId} sectionId={sectionId} fieldId={target.field_id} />
 
+        <div className="min-w-0">
         {unreadable ? <p style={{ ...NOTE, marginTop: 14 }}>紙には「判読できない字は採点しません。」と入ります。</p> : (
           <>
             <div style={{ height: 14 }} />
@@ -227,7 +265,7 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
             くわしく書く{!moreOpen && inside && `（${inside}）`}
           </summary>
           <label style={LABEL} htmlFor="finding-target">対象の語句</label>
-          <Input id="finding-target" value={targetText ?? target.text} placeholder={target.type === 'field' ? '欄全体' : ''}
+          <Input id="finding-target" value={targetText ?? target.text} placeholder={target.type === 'field' ? '答案全体' : ''}
             onChange={(e) => (pending ? actions.setPendingTargetText(e.target.value) : setTargetText(e.target.value))}
             onBlur={() => {
               if (targetText === null) return;
@@ -281,6 +319,8 @@ function Body({ id, text, unsaved }: { id: string; text: IssueText; unsaved: boo
             </div>
           )}
         </details>
+        </div>
+        </div>
       </div>
     </FloatingCard>
   );

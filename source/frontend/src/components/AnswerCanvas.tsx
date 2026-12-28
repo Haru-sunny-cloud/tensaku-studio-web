@@ -1,16 +1,23 @@
 /** 中央: 答案の紙と、その右上に浮くカード。紙には返却PDFと同じ赤入れが重なり、続きのページも最後に並ぶ */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
-import { CircleAlert, LoaderCircle } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { CircleAlert, LoaderCircle, PenLine } from 'lucide-react';
 import { isReferenceOpen, useCurrent, useStudio } from '../store/studioStore';
 import { underlineY } from '../lib/geometry';
 import { addedFields } from '../lib/labels';
 import { focusField } from '../lib/focusCheck';
+import { SHOW_FIELD } from '../lib/showField';
+import { writingRoom } from '../lib/writingRoom';
 import { urls } from '../api/client';
 import { useLiveBuild } from '../lib/liveBuild';
-import { CARD_SPACE, pageDpi, usePdfViewport } from '../lib/pdfViewport';
-import { Button, PdfToolbar, clampZoom, cx } from '../ui';
+import { useUnmarked } from '../lib/unmarked';
+import { CARD_SPACE, pageDpi, usePdfViewport, type PdfSpot } from '../lib/pdfViewport';
+import type { FieldRole } from '../types/contract';
+import { Button, PdfToolbar, Waiting, clampZoom, cx } from '../ui';
+import { NextAnswer } from './canvas/NextAnswer';
 import { PageImage, PageView } from './canvas/PageView';
-import { JUMP_TO_QUESTION, ZOOM_WRITING } from './FloatingScoreCard';
+import { JUMP_TO_QUESTION } from '../lib/changedPlace';
+import { JUMP_TO_REST, restSpot } from '../lib/ink';
+import { ZOOM_WRITING } from './FloatingScoreCard';
 import { WorkCard } from './WorkCard';
 
 const BAR = 40;
@@ -46,7 +53,7 @@ function Loading() {
   if (!answerId) return null;
   return (
     <div className="grid h-full place-content-center justify-items-center gap-3" style={{ color: 'var(--t3-muted)' }}>
-      <span className="flex items-center gap-2"><LoaderCircle size={16} className="animate-spin" aria-hidden />答案を開いています…</span>
+      <Waiting>答案を開いています</Waiting>
       {slow && <Button onClick={() => void refreshAnswer()}>もう一度読み込む</Button>}
     </div>
   );
@@ -58,6 +65,7 @@ function useNotice(): ReactNode {
   const mode = useStudio((s) => s.mode);
   const creating = useStudio((s) => !!s.creatingField);
   const page = useStudio((s) => s.page);
+  const share = useStudio((s) => (answer ? s.layoutShare[answer.id] : undefined));
   const { setMode, setCreatingField, setPage, selectField, confirmLayout, detectLayout } = useStudio.getState();
   if (!answer) return null;
 
@@ -74,7 +82,7 @@ function useNotice(): ReactNode {
   const detect = (label: string) => button(label, () => void detectLayout(false));
 
   if (answer.layout_status === 'detecting') {
-    return line(<span className="flex items-center gap-2"><LoaderCircle size={14} className="animate-spin stroke-2" aria-hidden />解答欄を探しています…</span>);
+    return line(<span className="flex items-center gap-2"><LoaderCircle size={14} className="animate-spin stroke-2" aria-hidden />解答欄を探しています…{share !== undefined && <span className="t3-num">{Math.floor(share * 100)}%</span>}</span>);
   }
   if (mode === 'adjust') {
     return line(creating ? '紙の上をドラッグして、枠で囲んでください' : '枠をドラッグして動かせます。点と文は変わりません', button('完了', () => setMode('annotate')));
@@ -118,7 +126,11 @@ function PaperStage() {
   /** 解答解説を並べている時、カードは App が紙の外（狭い窓では解答解説の上）に出す */
   const card = useStudio((s) => !isReferenceOpen(s));
   const built = useStudio((s) => s.builds[key]?.last_success ?? null);
+  const ungraded = useStudio((s) => !!s.envelopes[key]?.score?.ungraded_item_ids.length);
+  const waiting = useUnmarked().size > 0 || ungraded;
   const selectIssue = useStudio((s) => s.selectIssue);
+  /** なぞれる時で、書きかけの指摘もない */
+  const tracing = useStudio((s) => s.mode === 'annotate' && !s.pending && !s.unsavedDrafts[key]?.length);
   useLiveBuild();
   const notice = useNotice();
   const top = notice ? NOTICE : 0;
@@ -144,6 +156,10 @@ function PaperStage() {
     };
   };
 
+  const openQuestion = useStudio((s) => (s.notesOpen ? null : s.cardQuestionId));
+  /** 倍率や窓の大きさが変わっても画面に残す所。開いている指摘か、開いている設問の欄 */
+  const stay = (): PdfSpot | null => spot() ?? writingRoom(answer?.fields ?? [], openQuestion);
+
   const v = usePdfViewport('answer', {
     place: key,
     pageCount,
@@ -156,7 +172,7 @@ function PaperStage() {
       shown.current = n;
       if (n !== useStudio.getState().page) setPage(n);
     },
-    anchor: spot,
+    anchor: stay,
   });
 
   /** 紙を押した時刻。紙の上で開いた指摘は見えているので、紙を動かさない */
@@ -216,12 +232,21 @@ function PaperStage() {
     return () => window.removeEventListener(ZOOM_WRITING, press);
   }, []);
 
-  // 講評を開いたら、生徒の一言と講評欄のあるページを見せる。紙の講評欄を押して開いた時は、もう見えている
+  // 講評を開いたら、生徒の一言と講評欄のあるページを見せる。氏名などの欄に入ったら、写す所を見せる。紙の欄を押して開いた時は、もう見えている
   const notesOpen = useStudio((s) => s.notesOpen);
-  useEffect(() => {
-    if (!notesOpen || performance.now() - pressedAt.current < 300) return;
+  const fieldOf = (role: FieldRole) => answer?.fields.find((f) => f.role === role && !f.deleted);
+  /** 紙の見えている幅（カードの下は除く） */
+  const paperRoom = v.stageWidth - (card ? CARD_SPACE : 0) - SIDE * 2;
+  /** 講評は、返事をする一言と並べて見せる */
+  const beside = (role: FieldRole) => {
+    const [field, message] = [fieldOf(role), fieldOf('message')];
+    return field && role === 'overall' && message?.page === field.page
+      ? { x0: Math.min(field.box[0], message.box[0]), x1: Math.max(field.box[2], message.box[2]) } : null;
+  };
+  const showField = (role: FieldRole, always = false) => {
+    if (!always && performance.now() - pressedAt.current < 300) return;
     const el = stage.current;
-    const field = answer?.fields.find((f) => f.role === 'overall' && !f.deleted);
+    const field = fieldOf(role);
     const p = field && el?.querySelector<HTMLElement>(`[data-page="${field.page}"]`);
     if (!el || !field || !p) return;
     const r = el.getBoundingClientRect();
@@ -229,24 +254,56 @@ function PaperStage() {
     const top = b.top + field.box[1] * b.height - r.top;
     const bottom = b.top + field.box[3] * b.height - r.top;
     shown.current = field.page;
-    if (top < 16 || bottom > r.height - 16) el.scrollTo({ top: el.scrollTop + Math.min(top - 16, bottom - r.height + 48), behavior: smooth() });
+    const both = beside(role);
+    const fits = !!both && (both.x1 - both.x0) * b.width <= paperRoom + 1;
+    const left = b.left + (fits ? both.x0 : field.box[0]) * b.width - r.left;
+    const down = top < 16 || bottom > r.height - 16 ? Math.min(top - 16, bottom - r.height + 48) : 0;
+    const off = fits ? left < 0 || left + (both.x1 - both.x0) * b.width > paperRoom + SIDE * 2 : left < 0 || left > r.width / 2;
+    const across = off ? left - SIDE : 0;
+    // もう見えている時も送る。前の欄へ動いている途中なら、行き先が替わる
+    el.scrollTo({ top: el.scrollTop + down, left: el.scrollLeft + across, behavior: smooth() });
+  };
+  const show = useRef(showField);
+  show.current = showField;
+  /** 「手書きを大きく」では一言と講評が並んで入らないので、書いている間だけ入る大きさにする */
+  const lent = useRef<number | null>(null);
+  useEffect(() => {
+    const was = lent.current;
+    lent.current = null;
+    if (!notesOpen) {
+      if (was !== null && Math.abs(v.scale - was) < 0.004) toggle.current();
+      return;
+    }
+    const both = beside('overall');
+    const fit = both && clampZoom(paperRoom / ((both.x1 - both.x0) * (answer?.page_width_pt ?? 595) * (96 / 72)));
+    if (!isBig || !fit || fit >= v.scale) {
+      show.current('overall');
+      return;
+    }
+    lent.current = fit;
+    v.zoom(fit);
+    requestAnimationFrame(() => show.current('overall', true));
   }, [notesOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const ask = (e: Event) => show.current((e as CustomEvent<FieldRole>).detail);
+    window.addEventListener(SHOW_FIELD, ask);
+    return () => window.removeEventListener(SHOW_FIELD, ask);
+  }, []);
 
-  // 設問の行を押したら、その設問の欄へ送り、少しの間だけ欄を示す
+  // 設問の行を押したら、その設問の欄と、下の赤い文の入る所が見えるまで送り、少しの間だけ欄を示す
   const [flash, setFlash] = useState<{ questionId: string; nonce: number } | null>(null);
   useEffect(() => {
     const jump = (e: Event) => {
       const questionId = (e as CustomEvent<string>).detail;
       const el = stage.current;
-      const boxes = answer?.fields.filter((f) => f.role === 'answer' && !f.deleted && f.question_id === questionId)
-        .sort((a, b) => a.page - b.page || a.box[1] - b.box[1]) ?? [];
-      const p = boxes.length ? el?.querySelector<HTMLElement>(`[data-page="${boxes[0].page}"]`) : null;
+      const room = writingRoom(answer?.fields ?? [], questionId);
+      const p = room && el?.querySelector<HTMLElement>(`[data-page="${room.page}"]`);
       if (!el || !p) return;
-      shown.current = boxes[0].page;
+      shown.current = room.page;
       const r = el.getBoundingClientRect();
       const b = p.getBoundingClientRect();
-      const from = b.top + boxes[0].box[1] * b.height - r.top;
-      const to = b.top + boxes[0].box[3] * b.height - r.top;
+      const from = b.top + room.y * b.height - r.top;
+      const to = b.top + room.y1 * b.height - r.top;
       const left = big.current ? { left: el.scrollLeft + b.left + big.current.x0 * b.width - r.left - SIDE } : {};
       if (from < 16 || to > r.height - 16) el.scrollTo({ top: el.scrollTop + from - JUMP_TOP, ...left, behavior: smooth() });
       else if (big.current) el.scrollTo({ ...left, behavior: smooth() });
@@ -260,6 +317,20 @@ function PaperStage() {
     const t = window.setTimeout(() => setFlash(null), 1200);
     return () => window.clearTimeout(t);
   }, [flash]);
+
+  // 「→8ページに続く」を押したら、続きの頭まで送る
+  const goRest = (question: string) => {
+    const ink = useStudio.getState().inks[key]?.ink;
+    const at = ink && built && restSpot(ink, built, question);
+    if (at) v.reveal(at, smooth());
+  };
+  const rest = useRef(goRest);
+  rest.current = goRest;
+  useEffect(() => {
+    const ask = (e: Event) => rest.current((e as CustomEvent<string>).detail);
+    window.addEventListener(JUMP_TO_REST, ask);
+    return () => window.removeEventListener(JUMP_TO_REST, ask);
+  }, []);
 
   // 紙の外（余白）を押したら、指摘から離れる。送りの棒は除く
   const outside = (e: PointerEvent<HTMLDivElement>) => {
@@ -276,6 +347,8 @@ function PaperStage() {
   };
 
   if (!answer) return null;
+  /** 指摘が1件もない間だけ、なぞれば付くことを知らせる */
+  const untouched = tracing && !answer.issues.length && written.length > 0 && answer.layout_status !== 'detecting';
   return (
     <div className="relative h-full min-w-0 overflow-hidden">
       <PdfToolbar {...v.toolbar} writing={close === null ? undefined : { on: isBig, onClick: toggleBig }} />
@@ -292,15 +365,21 @@ function PaperStage() {
             <div key={`${key}/${n}`} data-page={n} className="relative shrink-0" style={{ width: v.width, height: v.height }}>
               {n <= own ? <PageView page={n} width={v.width} /> : built && project && (
                 <div className="paper t3-paper t3-sheet relative h-full w-full" title="続きのページ">
-                  <PageImage src={urls.buildPage(project.id, answer.id, built.id, n, pageDpi(v.width))} alt={`続きのページ ${n}`} />
-                  {(built.next_page ?? []).filter((p) => p.page === n).flatMap((p) => ([
-                    { box: p.title, name: `next-title-${p.question_id}`, label: '題を書く' },
-                    { box: p.answer, name: `transcript-${answer.fields.find((f) => f.role === 'answer' && !f.deleted && f.question_id === p.question_id && f.rows.length > 0 && f.content !== '空欄')?.id}`, label: '答案の文を打つ' },
-                  ]).map(({ box, name, label }) => box && (
-                    <button key={name} type="button" aria-label={label} title={label} className="t3-mark-box"
-                      onClick={() => { useStudio.getState().openQuestion(p.question_id); focusField(name); }}
-                      style={{ left: `${box[0] * 100}%`, top: `${box[1] * 100}%`, width: `${(box[2] - box[0]) * 100}%`, height: `${(box[3] - box[1]) * 100}%` }} />
-                  )))}
+                  <PageImage src={urls.buildPage(project.id, answer.id, built.id, n, pageDpi(v.width))} alt={`続きのページ ${n}`} composed />
+                  {/* まだの設問がある間は、紙の総得点と同じく、別紙の合計も出さない */}
+                  {waiting && built.next_total?.page === n && (
+                    <span aria-hidden className="absolute" data-hidden-total style={{ left: `${built.next_total.box[0] * 100}%`, top: `${built.next_total.box[1] * 100}%`,
+                      width: `${(built.next_total.box[2] - built.next_total.box[0]) * 100}%`, height: `${(built.next_total.box[3] - built.next_total.box[1]) * 100}%`, background: built.next_total.paper }} />
+                  )}
+                  {(built.next_page ?? []).filter((p) => p.page === n).map((p) => (
+                    <Fragment key={p.question_id}>
+                      <button type="button" aria-label="題を書く" title="題を書く" className="t3-mark-box"
+                        onClick={() => { useStudio.getState().openQuestion(p.question_id); focusField(`next-title-${p.question_id}`); }}
+                        style={{ left: `${p.title[0] * 100}%`, top: `${p.title[1] * 100}%`, width: `${(p.title[2] - p.title[0]) * 100}%`, height: `${(p.title[3] - p.title[1]) * 100}%` }} />
+                      <NextAnswer place={p} buildId={built.id}
+                        name={`transcript-${answer.fields.find((f) => f.role === 'answer' && !f.deleted && f.question_id === p.question_id && f.rows.length > 0 && f.content !== '空欄')?.id}`} />
+                    </Fragment>
+                  ))}
                   {built.mark_boxes.filter((m) => m.page === n).map((m, i) => (
                     <button key={i} type="button" aria-label="この指摘を開く" onClick={() => selectIssue(m.issue_id)}
                       className={cx('t3-mark-box', selectedIssueId === m.issue_id && 'is-selected')}
@@ -323,6 +402,11 @@ function PaperStage() {
           ))}
         </div>
       </div>
+      {untouched && (
+        <div className="t3-on-paper pointer-events-none absolute bottom-4 left-0 z-[5] grid justify-items-center" style={{ right: card ? CARD_SPACE : 0 }}>
+          <span className="t3-waiting"><PenLine aria-hidden />答案の字をなぞると、指摘を付けられます</span>
+        </div>
+      )}
       {card && (
         // カードの上端は、いつも紙の頭にそろえる。知らせの1行が出たら、一緒に下がる
         <div className="pointer-events-none absolute inset-x-0 bottom-0" style={{ top, zIndex: 6 }}><WorkCard /></div>

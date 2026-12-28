@@ -6,8 +6,11 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowRight, Check as CheckIcon, ChevronRight, CircleAlert, Download, FileText, Loader2 } from 'lucide-react';
 import { api, urls } from '../api/client';
 import { keyOf, useStudio } from '../store/studioStore';
-import { answerLabel, statusLabel } from '../lib/labels';
+import { assignmentOf, screenLabel, statusLabel } from '../lib/labels';
+import { markedTotal, ungradedNote } from '../lib/paperScore';
+import { unmarkedOf } from '../lib/unmarked';
 import type { Check, ExportJob, ExportRequest, Settings } from '../types/contract';
+import { useLate } from '../lib/late';
 import { groupChecks } from '../lib/groupChecks';
 import { BUILD_FAILED, isInternalText, readableCheck } from '../lib/buildError';
 import { isHoldingInput } from '../lib/holdingInput';
@@ -32,8 +35,7 @@ const warnKey = (c: Check) => `${c.where.answer_id}|${c.code}|${c.message}`;
 function collectChecks(ids: string[]): Check[] {
   const { project, envelopes } = useStudio.getState();
   if (!project) return [];
-  return ids.flatMap((id) =>
-    (envelopes[keyOf(project.id, id)]?.checks ?? []).map((c) => ({ ...c, where: { ...c.where, answer_id: id } })));
+  return ids.flatMap((id) => (envelopes[keyOf(project.id, id)]?.checks ?? []).map((c) => ({ ...c, where: { ...c.where, answer_id: id } })));
 }
 
 /**
@@ -67,6 +69,7 @@ export function ExportDialog({ format }: { format: 'pdf' | 'zip' }) {
   const settings = useStudio((s) => s.settings);
   const job = useStudio((s) => s.exportJob);
   const drafts = useStudio((s) => s.unsavedDrafts);
+  const builds = useStudio((s) => s.builds);
   const setModal = useStudio((s) => s.setModal);
   const actions = useStudio.getState();
   const [chosen, setChosen] = useState<string[]>(() =>
@@ -97,6 +100,7 @@ export function ExportDialog({ format }: { format: 'pdf' | 'zip' }) {
   }, [format]);
 
   const running = job?.status === 'queued' || job?.status === 'running';
+  const late = useLate(preparing || running || sending);
   useEffect(() => {
     if (!running) return;
     const t = window.setInterval(() => void useStudio.getState().refreshExport(), 1200);
@@ -122,11 +126,31 @@ export function ExportDialog({ format }: { format: 'pdf' | 'zip' }) {
   const draftCount = chosen.reduce((n, id) => n + (drafts[keyOf(project.id, id)]?.length ?? 0), 0);
   const nameOf = (id: string) => {
     const a = project.answers.find((x) => x.id === id);
-    return a ? answerLabel(a, project.answers) : '';
+    return a ? screenLabel(a, project.answers) : '';
   };
-  const known: Check[] = chosen.flatMap((id) =>
-    (envOf(id)?.checks ?? []).map((c) => ({ ...c, where: { ...c.where, answer_id: id } })));
-  const checks = (job?.status === 'blocked' ? job.checks : known).map(readableCheck);
+  /** だれの、何点の、何ページの物か。ページ数は、いまの内容で組んであって分かる時だけ */
+  const aboutOf = (id: string) => {
+    const env = envOf(id);
+    const answer = env?.answer ?? project.answers.find((a) => a.id === id)!;
+    const questions = assignmentOf(project, answer)?.questions ?? [];
+    const unmarked = unmarkedOf(useStudio.getState(), project.id, answer, questions);
+    const build = builds[keyOf(project.id, id)];
+    const pages = build?.up_to_date ? build.last_success?.page_count : null;
+    const name = (format === 'pdf' && studentName.trim()) || answer.student.name.trim();
+    return {
+      name: name === nameOf(id) ? '' : name,
+      points: [env?.score && `${markedTotal(env.score, unmarked)} / ${env.score.max_points}点`, ungradedNote(env?.score, questions, unmarked), pages && `${pages}ページ`].filter(Boolean).join('・'),
+    };
+  };
+  /** 答案の行の中身。氏名は折り返してもよいが、点は1行のまま見せる */
+  const about = (id: string) => {
+    const { name, points } = aboutOf(id);
+    return <>
+      <span className="t3-box-main [overflow-wrap:anywhere]">{nameOf(id)}{name && `　${name}`}</span>
+      {points && <span className="t3-small t3-num t3-muted shrink-0">{points}</span>}
+    </>;
+  };
+  const checks = (job?.status === 'blocked' ? job.checks : collectChecks(chosen)).map(readableCheck);
   const listed = checks.filter((c) => !solvedHere(c, format));
   const stops = listed.filter((c) => c.severity === 'stop').length;
   const warns = listed.length - stops;
@@ -212,6 +236,7 @@ export function ExportDialog({ format }: { format: 'pdf' | 'zip' }) {
   /** その答案の確認事項の件数（答案が分からない物は、先頭の答案に数える）。下のパネルと同じ数え方で見せる */
   const countOf = (id: string, severity: Check['severity']) => groupChecks(listed.filter((c) =>
     c.severity === severity && (c.where.answer_id === id || (!c.where.answer_id && id === chosen[0])))).length;
+  const stopCount = chosen.reduce((n, id) => n + countOf(id, 'stop'), 0);
   const stopped = chosen.filter((id) => countOf(id, 'stop') > 0);
   const warned = chosen.filter((id) => countOf(id, 'warn') > 0);
   const warnedFirst = answerId && warned.includes(answerId) ? answerId : warned[0];
@@ -221,11 +246,13 @@ export function ExportDialog({ format }: { format: 'pdf' | 'zip' }) {
   const next = format === 'pdf' && at >= 0 ? project.answers[at + 1] : undefined;
 
   const label = () => {
-    if (preparing) return <>{SPIN}確認中…</>;
+    if (preparing) return late ? <>{SPIN}確認中…</> : '返却PDFを書き出す';
     if (running) return <>{SPIN}作成中 {Math.round((job?.progress ?? 0) * 100)}%</>;
     if (sending) return <>{SPIN}送っています…</>;
-    if (surnameMissing) return '姓を入れると書き出せます';
-    if (nameMissing) return '氏名を入れると書き出せます';
+    // 残っている物を全部言う。1つだけ言うと、それを済ませれば書き出せると思わせてしまう
+    const left = [surnameMissing && '姓', nameMissing && '氏名', stops > 0 && `直す所${stopCount}件`].filter(Boolean);
+    if (incomplete && left.length > 1) return `${left.join('・')}が残っています`;
+    if (incomplete) return `${left[0]}を入れると書き出せます`;
     if (dirty) return stops ? '保存して確かめる' : '保存して書き出す';
     if (stops) return '直す所を直すと書き出せます';
     if (job?.status === 'failed') return 'もう一度書き出す';
@@ -285,7 +312,7 @@ export function ExportDialog({ format }: { format: 'pdf' | 'zip' }) {
                           setChosen(e.target.checked ? [...chosen, a.id] : chosen.filter((x) => x !== a.id));
                           useStudio.setState({ exportJob: null });
                         }} />
-                      <span className="t3-box-main [overflow-wrap:anywhere]">{nameOf(a.id)}</span>
+                      {about(a.id)}
                       <span className="t3-small t3-muted shrink-0">{statusLabel[a.status].text}</span>
                     </label>
                   ))}
@@ -299,8 +326,9 @@ export function ExportDialog({ format }: { format: 'pdf' | 'zip' }) {
                 <Box>
                   {format === 'pdf' && chosen.map((id) => (
                     <BoxRow key={id}>
-                      <FileText aria-hidden className="t3-muted" />
-                      <span className="t3-box-main [overflow-wrap:anywhere]">{nameOf(id)}</span>
+                      {late ? SPIN : <FileText aria-hidden className="t3-muted" />}
+                      {about(id)}
+                      {late && <span className="t3-small t3-muted shrink-0">{preparing ? '確認中' : '書き出し中'}</span>}
                     </BoxRow>
                   ))}
                   {showSurname && (

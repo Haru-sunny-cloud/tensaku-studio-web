@@ -53,6 +53,16 @@ def _family(name: str) -> str | None:
     return next((short for known, short in OURS.items() if known.replace(" ", "") in name.replace(" ", "")), None)
 
 
+INK_EDGES, HALO_EDGE = (0.035, 0.03), 0.22      # 道具が付ける字の縁の太さ（字の大きさに対する割合。本文・続きのページ・白い縁）
+
+
+def _edge(span: dict) -> float:
+    """字の縁の太さ。リンク版の PyMuPDF は、字の前に引いた線の太さを返すことがあるので、道具が使わない太さなら決まりの太さにする。"""
+    size, read = span["size"], span["linewidth"]
+    known = (HALO_EDGE,) if min(span["color"]) > 0.99 else INK_EDGES
+    return round(read if any(abs(read - size * r) < 0.011 for r in known) else size * known[0], 2)
+
+
 def page_ink(page: pymupdf.Page) -> dict:
     """1ページの赤入れ。描く順に並べる。"""
     texts = []
@@ -64,7 +74,7 @@ def page_ink(page: pymupdf.Page) -> dict:
         x, y = first[2]
         texts.append({"x": round(x, 2), "y": round(y, 2), "w": round(last[3][2] - x, 2), "size": round(span["size"], 2), "font": family,
                       "text": "".join(chr(c[0]) for c in span["chars"]), "color": _hex(span["color"]),
-                      "stroke": round(span["linewidth"], 2) if span["type"] == 1 else None})
+                      "stroke": _edge(span) if span["type"] == 1 else None})
     paths = [{"d": _path(d), "stroke": _hex(d["color"]), "width": round(d["width"] or 0, 2), "fill": _hex(d["fill"]),
               "box": [round(v, 2) for v in d["rect"]]}
              for d in page.get_drawings() if _is_ours(d["color"] or d["fill"]) and (d["color"] is None or _is_ours(d["color"]))]
@@ -127,6 +137,13 @@ def _tag_marks(pages: list[dict], placement: dict, positions: dict, issue_of: di
                         p["marks"].append(issue)
 
 
+def _frame(page: dict, text: dict) -> list[dict]:
+    """ほめ言葉を囲む、はんこの枠。"""
+    x0, x1, y = text["x"], text["x"] + text["w"], text["y"]
+    return [p for p in page["paths"] if not p.keys() & {"marks", "verdict"} and p["box"][0] <= x0 and x1 <= p["box"][2]
+            and p["box"][1] <= y <= p["box"][3] and p["box"][3] - p["box"][1] < 3 * text["size"]]
+
+
 def _tag_scores(pages: list[dict], placement: dict) -> None:
     by_page: dict[int, list[dict]] = {}
     for score in placement["小計"]:
@@ -156,10 +173,16 @@ def _tag_scores(pages: list[dict], placement: dict) -> None:
             for t in pages[n - 1]["texts"]:
                 if t["size"] == 9.5 and t["text"] == word and "verdict" not in t:
                     t["verdict"] = question
+                    for p in _frame(pages[n - 1], t):
+                        p |= {"verdict": question, "word": True}
                     break
     for page in pages:
         for t in page["texts"]:
-            if t["size"] == 16.0 and t["text"] == placement.get("総得点"):
+            if t["size"] == 9.5 and "verdict" not in t and t["text"] == placement.get("ほめ言葉", {}).get("合計"):
+                t["praise"] = True
+                for p in _frame(page, t):
+                    p["praise"] = True
+            elif t["size"] == 16.0 and t["text"] == placement.get("総得点"):
                 t["total"] = True
             elif t["size"] == 9.0 and "question" not in t:      # 9pt の残りは講評だけ
                 t["overall"] = True

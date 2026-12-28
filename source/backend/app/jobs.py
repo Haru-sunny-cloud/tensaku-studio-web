@@ -143,7 +143,7 @@ class LayoutJobs:
         try:
             if self._closing.is_set():
                 return              # 次に起動したとき `recover()` が印を外す
-            self._publish(project_id, job := job.model_copy(update={"status": "running", "progress": 0.1}))
+            self._publish(project_id, job := job.model_copy(update={"status": "running"}))
             try:
                 self._finish(project_id, job.answer_id, work(*self._store.get_answer(project_id, job.answer_id)))
             except StudioError as e:

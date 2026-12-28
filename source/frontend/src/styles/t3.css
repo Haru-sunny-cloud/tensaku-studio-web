@@ -18,8 +18,10 @@
   --t3-press: rgb(212 212 216 / .64);            /* 選んだ点 */
   --t3-seg: rgb(212 212 216 / .4);               /* 切り替えの外枠 */
   --t3-seg-on: #fcfcfc;
-  --t3-row-on: #fff;                             /* 左の一覧で選んだ行 */
-  --t3-row-hover: #fcfcfc;
+  /* 一覧とメニューの行。選んだ行より、乗せた行を一段薄く */
+  --t3-row-picked: var(--t3-hover);
+  --t3-row-hover: color-mix(in srgb, var(--t3-hover) 60%, transparent);
+  --t3-row-on: #fff;                             /* 左の一覧で選んだ行（灰色の面の上） */
 
   /* 字 */
   --t3-ink: #18181b;
@@ -58,8 +60,9 @@
   --t3-press: rgb(255 255 255 / .16);
   --t3-seg: rgb(255 255 255 / .05);
   --t3-seg-on: rgb(255 255 255 / .1);
-  --t3-row-on: rgb(255 255 255 / .07);
+  --t3-row-picked: rgb(255 255 255 / .09);
   --t3-row-hover: rgb(255 255 255 / .05);
+  --t3-row-on: var(--t3-row-picked);
 
   --t3-ink: #f5f5f5;
   --t3-muted: #a1a1a1;
@@ -178,12 +181,16 @@
 .t3-select > span { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
 .t3-select > svg { width: 14px; height: 14px; opacity: .7; }
 
+.t3-card-list::after { content: ''; display: block; height: var(--steady, 0); }
+
 /* ---- 右上に浮くカード。親は position: relative。上の 52 = PDFの帯 40 ＋ 紙の上の余白 12 ---- */
 .t3-card {
   position: absolute; top: 52px; right: 12px; z-index: 6;
   display: flex; flex-direction: column;
   width: 280px; max-height: calc(100% - 64px); border-radius: 16px;
 }
+.t3-card-head { flex: none; }
+.t3-card-head:has(+ .t3-card-list > *) { border-bottom: 1px solid color-mix(in srgb, var(--t3-line) 65%, transparent); }
 .t3-card-pinned { flex: none; border-top: 1px solid color-mix(in srgb, var(--t3-line) 65%, transparent); }
 .t3-card-below { flex: none; max-height: 55%; border-top: 1px solid color-mix(in srgb, var(--t3-line) 65%, transparent); }
 .t3-card-section { padding: 8px 8px 10px; }
@@ -200,7 +207,8 @@
 }
 .t3-card-row svg { color: var(--t3-muted); }
 button.t3-card-row { cursor: pointer; }
-button.t3-card-row:hover, .t3-card-row.is-on { background: color-mix(in srgb, var(--t3-ink) 4%, transparent); }
+button.t3-card-row:hover { background: var(--t3-row-hover); }
+.t3-card-row.is-on { background: var(--t3-row-picked); }
 .t3-card-row-label { flex: 1; overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
 .t3-card-row-value { color: var(--t3-muted); font-size: 12px; line-height: 16px; font-weight: 400; font-variant-numeric: tabular-nums; }
 button.t3-card-row:hover .t3-card-row-value, .t3-card-row.is-on .t3-card-row-value { color: var(--t3-muted-on-float-hover); }
@@ -225,7 +233,8 @@ button.t3-card-row:hover .t3-card-row-value, .t3-card-row.is-on .t3-card-row-val
   display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 4px 8px;
   border: 0; border-radius: 4px; background: none; text-align: left; cursor: pointer;
 }
-.t3-menu-item:hover { background: var(--t3-hover); }
+.t3-menu-item:hover { background: var(--t3-row-hover); }
+.t3-menu-item[aria-selected="true"] { background: var(--t3-row-picked); }
 .t3-menu-item svg, .t3-menu-hint { color: var(--t3-muted); }
 .t3-menu-item:hover .t3-menu-hint { color: var(--t3-muted-on-float-hover); }
 .t3-menu-check { flex: none; width: 16px; }
@@ -384,7 +393,8 @@ button.t3-card-row:hover .t3-card-row-value, .t3-card-row.is-on .t3-card-row-val
 .t3-table td { height: 28px; padding: 0 8px; }
 .t3-table td:first-child { border-radius: 6px 0 0 6px; }
 .t3-table td:last-child { border-radius: 0 6px 6px 0; }
-.t3-table tbody tr:hover > td, .t3-table tr.is-on > td { background: var(--t3-hover); }
+.t3-table tbody tr:hover > td { background: var(--t3-row-hover); }
+.t3-table tbody tr.is-on > td { background: var(--t3-row-picked); }
 
 @media (prefers-reduced-motion: reduce) {
   .t3-switch::after { transition: none !important; }
@@ -408,7 +418,6 @@ button.t3-card-row:hover .t3-card-row-value, .t3-card-row.is-on .t3-card-row-val
 .t3-side-row:hover > .t3-side-tools, .t3-side-tools:has(:focus-visible, [aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
 .t3-side-row:hover .t3-side-time, .t3-side-row:has(.t3-side-tools :focus-visible, .t3-side-tools [aria-expanded="true"]) .t3-side-time { visibility: hidden; }
 :root[data-theme="dark"] .t3-side-badge { background: oklch(.32 .05 var(--hue)); color: oklch(.86 .07 var(--hue)); }
-:root[data-theme="dark"] :is(button.t3-card-row:hover, .t3-card-row.is-on) { background: rgb(255 255 255 / .09); }
 
 /* リンクで開ける版の、最初の用意 */
 .t3-boot { display: grid; justify-items: center; align-content: center; gap: 12px; min-height: 100vh; padding: 24px; text-align: center; }
@@ -418,3 +427,21 @@ button.t3-card-row:hover .t3-card-row-value, .t3-card-row.is-on .t3-card-row-val
 .t3-boot pre { max-width: min(640px, 100%); max-height: 200px; overflow: auto; font-size: 11px; text-align: left; white-space: pre-wrap; color: var(--t3-muted); }
 .t3-boot-bar { width: 240px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--t3-line, #e8e8ea); }
 .t3-boot-bar i { display: block; width: 0; height: 100%; border-radius: 2px; background: currentColor; transition: width .4s; }
+
+/* ---- 待っている場所。これから埋まる欄は薄い面を動かし、紙の上には札を置く ---- */
+.t3-reading {
+  background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--t3-ink) 7%, transparent) 50%, transparent 70%) 0 0 / 250% 100%,
+    color-mix(in srgb, var(--t3-ink) 3%, var(--t3-field));
+  animation: t3-reading 1.6s linear infinite;
+}
+.t3-reading-block { flex: none; height: 32px; border-radius: 8px; opacity: .6; }
+@keyframes t3-reading { from { background-position: 125% 0, 0 0; } to { background-position: -45% 0, 0 0; } }
+.t3-waiting {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px 0 10px;
+  border: 1px solid var(--t3-line); border-radius: 8px; background: var(--t3-control); box-shadow: 0 1px 2px rgb(0 0 0 / .05);
+  color: var(--t3-ink); font: 500 12px/16px var(--t3-font); white-space: nowrap; pointer-events: none; animation: t3-appear .2s ease-out;
+}
+.t3-waiting > svg { flex: none; width: 14px; height: 14px; stroke-width: 2; color: var(--t3-muted); }
+@keyframes t3-appear { from { opacity: 0; } }
+.t3-waiting-paper { flex: 1; min-height: 0; overflow: hidden; padding: 52px 16px 0; }
+.t3-waiting-paper > div { display: grid; place-items: center; width: 100%; max-width: 794px; max-height: calc(100% - 12px); margin: 0 auto; aspect-ratio: 595 / 842; }

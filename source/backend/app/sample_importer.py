@@ -19,7 +19,7 @@ from .models import (
     RubricItem, Row, SampleInfo, Section, Span, Student, Target, WritingStyle,
 )
 from .engine_adapter import OVERALL_KEYS, SHEET_ROLES, UNREADABLE_TEXT
-from .scoring import join_prompt
+from .scoring import join_prompt, settled_questions
 from .settings import SAMPLES_DIR
 from .storage import Store, default_comments, inspect_pdf, now, sha256, source_stem
 
@@ -230,7 +230,7 @@ def _answer(assignment: Assignment, folder: Path, source_name: str, files: dict[
                 for c in corrections["短評"]]
     overall = {name: corrections["講評"].get(key) or "" for name, key in OVERALL_KEYS}
     person = reading.get("記名") or {}
-    return Answer(
+    answer = Answer(
         id="a" + _ANSWER_DIR.fullmatch(folder.name).group(1), revision=1, assignment_id=assignment.id, source_name=source_name,
         source_sha256=digest, normalized_sha256=sha256(normalized), page_count=pages, page_width_pt=width, page_height_pt=height,
         student=Student(name=person.get("氏名") or "", course=person.get("講座") or ""),
@@ -238,7 +238,9 @@ def _answer(assignment: Assignment, folder: Path, source_name: str, files: dict[
         fields=fields, issues=issues, judgements=judgements, comments=default_comments(assignment, comments),
         overall=OverallComment(**overall), exported=None, updated_at=now(),
         legacy={"読み取り": _without(reading, "答案ID", "課題ID", "原本", "欄", "用紙の欄", "あなたからの一言", "記名"),
-                "行の位置": _without(files["行の位置"], "欄", "原本のSHA256"), "採点": {"道具": grading["道具"]}}), normalized
+                "行の位置": _without(files["行の位置"], "欄", "原本のSHA256"), "採点": {"道具": grading["道具"]}})
+    answer.correct = settled_questions(assignment, answer)
+    return answer, normalized
 
 
 # ---------------------------------------------------------------- 取り込み

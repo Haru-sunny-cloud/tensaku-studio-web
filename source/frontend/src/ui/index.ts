@@ -14,3 +14,4 @@ export * from './Box';
 export * from './Switch';
 export * from './Notice';
 export { cx } from './cx';
+export * from './Waiting';

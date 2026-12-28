@@ -1,6 +1,6 @@
 /** 指摘の文を書く、ただ1つの欄。書いた順に紙へ出る。囲む行は、欄の中でも四角で見せる */
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
-import { BOX, boxRange, joinFinding, splitFinding, toggleBox } from '../../lib/findingText';
+import { BOX, boxRange, joinFinding, pickedLines, splitFinding, toggleBox } from '../../lib/findingText';
 import type { IssueKind, IssueText } from '../../types/contract';
 import { AutoTextarea } from '../../ui';
 import { SelectionBar } from './SelectionBar';
@@ -27,8 +27,8 @@ export function FindingText({ ref, kind, text, onWrite }: {
 
   const lines = raw.split('\n');
   const box = kind === 'うっかり' ? null : boxRange(lines);
-  const lineOf = (at: number) => raw.slice(0, at).split('\n').length - 1;
-  const boxed = !!box && !!picked && lineOf(picked[0]) >= box[0] && lineOf(picked[1]) <= box[1];
+  const rows = picked && pickedLines(raw, ...picked);
+  const boxed = !!box && !!rows && rows.from >= box[0] && rows.to <= box[1];
 
   const write = (next: string) => {
     setDraft(next);
@@ -55,7 +55,11 @@ export function FindingText({ ref, kind, text, onWrite }: {
       caret.current = null;
       see();
     }
-    if (el && back.current) back.current.scrollTop = el.scrollTop;
+    if (el && back.current) {
+      // 送りの棒が出ると、打つ欄だけ字の幅が狭まる。同じ幅で折り返さないと、四角の行の数が合わない
+      back.current.style.right = `${1 + el.offsetWidth - 2 - el.clientWidth}px`;
+      back.current.scrollTop = el.scrollTop;
+    }
   });
 
   return (
@@ -69,11 +73,13 @@ export function FindingText({ ref, kind, text, onWrite }: {
         </div>
         <AutoTextarea id="finding-text" ref={area} data-focus="issue-text" aria-label="指摘の文" value={raw}
           placeholder={kind === '減点なし' ? '点を引かない理由' : kind === 'うっかり' ? '例：つづりの誤りです。“went” と直しましょう。'
-            : '例：主語の訳の誤りです。「だれでも」としましょう。\n続けて、覚える決まりや理由（文を選ぶと四角で囲めます）'}
+            : `例：主語の訳の誤りです。「だれでも」としましょう。\n続けて、覚える決まりや理由（${MAC ? '⌘E' : 'Ctrl E'} でその行を四角に）`}
           onChange={(e) => { write(e.target.value); see(); }} onSelect={see} onBlur={() => setPicked(null)}
           onScroll={(e) => { if (back.current) back.current.scrollTop = e.currentTarget.scrollTop; }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            // 点を選ぶと、もうこの欄に居る。続けて押した「文へ進む」Enter で、頭に空の行を作らない
+            if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.currentTarget.value) { e.preventDefault(); return; }
             if (kind !== 'うっかり' && (MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey) && !e.shiftKey && !e.altKey && e.code === 'KeyE') {
               e.preventDefault();
               e.stopPropagation();

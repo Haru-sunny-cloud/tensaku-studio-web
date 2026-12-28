@@ -3,35 +3,37 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { ChevronRight, Loader2 } from 'lucide-react';
 import { api, toApiRequestError, urls } from '../api/client';
 import { openAssignment, useStudio } from '../store/studioStore';
-import { pageDpi, usePdfViewport, type ViewPlace } from '../lib/pdfViewport';
-import { flushKeyPlaces, keyPlaceId, noteKeyPlace, readKeyPlace } from '../lib/keyPlaces';
+import { pageDpi, usePdfViewport } from '../lib/pdfViewport';
 import { hasTypedItems, typedContent } from '../lib/assignmentDraft';
 import { questionName } from '../lib/labels';
 import type { Assignment } from '../types/contract';
 import { PdfSlot, pickPdfs } from './common/PdfSlot';
-import { Button, PdfToolbar, Select } from '../ui';
+import { Button, PdfToolbar, Select, Waiting, WaitingPaper } from '../ui';
 
 /** 差し替えた後に古いページ画像を出さないための印。開き直しても変わらないように部品の外に持つ */
 const opened = Date.now();
 const A4 = { width: 595, height: 842 };
 /** 読めたページの大きさ（pt）。開き直したときに、紙の大きさが動かないように控える */
 const sizes = new Map<string, typeof A4>();
+/** 手で動かしたままの所（KeyPages の here）。設問が替わるまで、設問の場所へ戻さない */
+let moved = '';
 
-/** 入力してある問題・模範解答・採点基準。減点の上限や、自動で付く「正答」だけなら出さない */
+/** いまの設問に入力してある問題・模範解答・採点基準。減点の上限や、自動で付く「正答」だけなら出さない */
 function Typed({ assignment, open }: { assignment: Assignment; open: boolean }) {
   const active = useStudio((s) => s.activeQuestionId);
   const setActive = useStudio((s) => s.setActiveQuestion);
   const questions = assignment.questions;
   const q = questions.find((x) => x.id === active) ?? questions[0];
-  const typed = typedContent(questions);
+  const typed = q ? typedContent([q]) : [];
+  // 入力のない設問をはさんでも、開いたか閉じたかは変えない
+  const [shown, setShown] = useState(open);
   if (!q || !typed.length) return null;
   return (
-    <details open={open} className="shrink-0 border-b border-(--t3-line) px-4 py-1.5">
+    <details open={shown} onToggle={(e) => setShown(e.currentTarget.open)} className="shrink-0 border-b border-(--t3-line) px-4 py-1.5">
       <summary className="t3-fold t3-small t3-muted">入力した{typed.join('・')}<ChevronRight aria-hidden /></summary>
       <div className="mt-2 t3-scroll max-h-[30vh] space-y-3 pb-2">
         <Select aria-label="設問を選ぶ" className="w-full" value={q.id} onChange={setActive}
-          options={questions.map((x) => ({ value: x.id, label: `${questionName(x, x.id)}（${x.max_points}点）` }))} />
-        {!typedContent([q]).length && <p className="text-(--t3-muted)">この設問には入力がありません。</p>}
+          options={questions.filter((x) => typedContent([x]).length).map((x) => ({ value: x.id, label: `${questionName(x, x.id)}（${x.max_points}点）` }))} />
         {q.prompt?.trim() && <section><h3 className="mb-1 text-[12px] text-(--t3-muted)">問題</h3><p className="whitespace-pre-wrap">{q.prompt}</p></section>}
         {q.model_answer?.trim() && <section><h3 className="mb-1 text-[12px] text-(--t3-muted)">模範解答</h3><p className="whitespace-pre-wrap">{q.model_answer}</p></section>}
         {hasTypedItems(q) && (
@@ -50,46 +52,37 @@ function Typed({ assignment, open }: { assignment: Assignment; open: boolean }) 
   );
 }
 
-type Places = Record<string, { page: number; y: number }>;
+function KeyImage({ n, src, onLoad }: { n: number; src: string; onLoad: (img: HTMLImageElement) => void }) {
+  const [shown, setShown] = useState(false);
+  return (
+    <>
+      <img loading="lazy" draggable={false} alt={`解答解説 ${n} ページ`} className="block size-full select-none" src={src}
+        onLoad={(e) => { setShown(true); onLoad(e.currentTarget); }} onError={() => setShown(true)} />
+      {!shown && <div className="t3-on-paper absolute inset-0 grid place-items-center"><Waiting>ページを読み込み中</Waiting></div>}
+    </>
+  );
+}
+
+interface Spot { page: number; y: number }
 
 /**
- * 解答解説の紙。active（設問の番号）が替わると、その設問の場所を出す。
- * readPlace は、その設問で最後に見ていた所。なければ find が拾った場所（解答例の載った採点基準か、解答の節）へ動く。
+ * 解答解説の紙。spot を渡すと、設問が替わるたび（turn が進むたび）に、その場所を出す。
+ * 手で動かした後は、設問が替わるまで動かさない。
  */
-export function KeyPages({ place, count, url, active, ids, find, readPlace, onView, over = false }: {
-  place: string; count: number; url: (n: number, dpi: 144 | 200) => string; active: string | null; ids: string[];
-  find: (ids: string[]) => Promise<Places>; readPlace?: (question: string) => ViewPlace | null; onView?: (at: ViewPlace) => void; over?: boolean;
+export function KeyPages({ place, count, url, spot, turn, over = false }: {
+  place: string; count: number; url: (n: number, dpi: 144 | 200) => string; spot?: Spot; turn?: number; over?: boolean;
 }) {
   const reconnects = useStudio((s) => s.reconnects);
   const [, redraw] = useState(0);
   const sizeAt = (n: number) => sizes.get(`${place}/${n}`) ?? sizes.get(`${place}/1`) ?? A4;
   const first = sizeAt(1);
-  const v = usePdfViewport('reference', { place, pageCount: count, pageWidth: first.width, pageHeight: first.height, remember: true, over, onView });
+  const here = `${place}/${turn}`;
+  const v = usePdfViewport('reference', { place, pageCount: count, pageWidth: first.width, pageHeight: first.height, remember: true, over, onView: () => { moved = here; } });
 
-  const [found, setFound] = useState<Places>({});
-  const wanted = ids.join('\n');
-  const finder = useRef(find);
-  finder.current = find;
-  useEffect(() => {
-    let alive = true;
-    // 番号を打っている間は待つ
-    const timer = window.setTimeout(() => {
-      finder.current(wanted.split('\n').filter(Boolean)).then((r) => { if (alive) setFound(r); }).catch(() => { /* 目安なので、なくてよい */ });
-    }, 150);
-    return () => { alive = false; window.clearTimeout(timer); };
-  }, [place, wanted]);
-
-  // 設問が替わったら、その場所を出す。前の設問と同じ場所なら動かさない
-  const shown = useRef('');
+  // 閉じて開き直した時の、手で動かした場所は、紙（remember）が覚えている
   useLayoutEffect(() => {
-    if (!active) return;
-    const at = readPlace?.(active) ?? null;
-    const guess = found[active];
-    const spot = guess && guess.page <= count ? `${guess.page}/${guess.y}` : '';
-    if (at) v.show(at);
-    else if (spot && spot !== shown.current) v.showHead(guess);
-    shown.current = at ? '' : spot || shown.current;
-  }, [active, place, count, found]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (spot && spot.page <= count && moved !== here) v.showHead(spot);
+  }, [here, count, spot?.page, spot?.y]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -103,9 +96,8 @@ export function KeyPages({ place, count, url, active, ids, find, readPlace, onVi
             const src = url(n, dpi);
             return (
               <div key={n} data-page={n} className="paper t3-paper t3-sheet relative shrink-0" style={shown}>
-                <img loading="lazy" draggable={false} alt={`解答解説 ${n} ページ`} className="block size-full select-none"
-                  src={reconnects ? `${src}&retry=${reconnects}` : src}
-                  onLoad={({ currentTarget: img }) => {
+                <KeyImage n={n} src={reconnects ? `${src}&retry=${reconnects}` : src}
+                  onLoad={(img) => {
                     // 寸法は PDF ごとに違うので、読めた画像から決める
                     const width = (img.naturalWidth * 72) / dpi;
                     const height = (img.naturalHeight * 72) / dpi;
@@ -124,22 +116,26 @@ export function KeyPages({ place, count, url, active, ids, find, readPlace, onVi
 
 function Pages({ pid, assignment, count, version, over }: { pid: string; assignment: Assignment; count: number; version: string; over: boolean }) {
   const active = useStudio((s) => s.activeQuestionId);
-  useEffect(() => flushKeyPlaces, []);
+  const turn = useStudio((s) => s.questionTurn);
+  // 採点基準に載った解答例か、解答の節。目安なので、なくてよい
+  const [found, setFound] = useState<Record<string, Spot>>({});
+  const ids = assignment.questions.map((q) => q.id).join('\n');
+  useEffect(() => {
+    let alive = true;
+    api.answerKeyPlaces(pid, assignment.id).then((r) => { if (alive) setFound(r); }).catch(() => {});
+    return () => { alive = false; };
+  }, [pid, assignment.id, version, ids]);
   return (
-    <KeyPages place={`${pid}/${assignment.id}/${version}`} count={count} over={over} active={active} ids={assignment.questions.map((q) => q.id)}
-      url={(n, dpi) => urls.answerKeyPage(pid, assignment.id, n, dpi, version)}
-      find={() => api.answerKeyPlaces(pid, assignment.id)}
-      readPlace={(q) => readKeyPlace(keyPlaceId(pid, assignment.id, q), count)}
-      onView={(at) => {
-        // 送った時に開いている設問の場所として覚える
-        const question = useStudio.getState().activeQuestionId;
-        if (question) noteKeyPlace(keyPlaceId(pid, assignment.id, question), at);
-      }} />
+    <KeyPages place={`${pid}/${assignment.id}/${version}`} count={count} over={over} spot={active ? found[active] : undefined} turn={turn}
+      url={(n, dpi) => urls.answerKeyPage(pid, assignment.id, n, dpi, version)} />
   );
 }
 
-/** 課題を作る画面の横に出す解答解説。まだ案件がないので、サーバーには一時だけ預ける */
-export function DraftKeyPane({ file, active, ids }: { file: File; active: string | null; ids: string[] }) {
+/**
+ * 課題を作る画面の横に出す解答解説。まだ案件がないので、サーバーには一時だけ預ける。
+ * 開いている所の配点表を写していくので、書く設問を替えても動かさない。
+ */
+export function DraftKeyPane({ file }: { file: File }) {
   const [got, setGot] = useState<{ id: string; page_count: number } | null>(null);
   const [error, setError] = useState('');
   const reconnects = useStudio((s) => s.reconnects);
@@ -151,10 +147,9 @@ export function DraftKeyPane({ file, active, ids }: { file: File; active: string
     return () => { alive = false; };
   }, [file, reconnects]);
   if (error) return <p role="status" className="t3-warn p-4 text-[12px]">{error}</p>;
-  if (!got) return <p role="status" className="flex items-center gap-1 p-4 text-[12px] text-(--t3-muted)"><Loader2 size={16} aria-hidden className="animate-spin" />解答解説を開いています…</p>;
+  if (!got) return <WaitingPaper>解答解説を開いています</WaitingPaper>;
   return (
-    <KeyPages key={got.id} place={`draft/${got.id}`} count={got.page_count} active={active} ids={ids}
-      url={(n, dpi) => urls.draftKeyPage(got.id, n, dpi)} find={(q) => (q.length ? api.draftKeyPlaces(got.id, q) : Promise.resolve({}))} />
+    <KeyPages key={got.id} place={`draft/${got.id}`} count={got.page_count} url={(n, dpi) => urls.draftKeyPage(got.id, n, dpi)} />
   );
 }
 
@@ -198,6 +193,7 @@ export function ReferencePane({ card, over = false }: { card?: ReactNode; over?:
             </p>
           </div>
         )}
+        {pdf && busy && <div className="pointer-events-none absolute inset-x-0 top-14 z-10 grid justify-items-center"><Waiting>{busy}</Waiting></div>}
         {card}
       </div>
       {pdf && (

@@ -1,11 +1,13 @@
 /** 左の一覧。上＝名前と検索、中央＝講座（開いても中央の画面は変えない）、下＝設定・明るさ・キー */
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
-  ChevronRight, CircleCheck, Ellipsis, Keyboard, Loader2, Moon, PanelLeftClose, Search, Settings as SettingsIcon, SquarePen, Sun, Undo2,
+  ChevronRight, CircleCheck, Ellipsis, Keyboard, Loader2, Moon, PanelLeftClose, Plus, Search, Settings as SettingsIcon, SquarePen, Sun, Undo2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { keyOf, useStudio } from '../store/studioStore';
-import { answerLabel, statusLabel } from '../lib/labels';
+import { answerLabel, assignmentOf, screenLabel, statusLabel } from '../lib/labels';
+import { markedTotal, ungradedQuestions } from '../lib/paperScore';
+import { unmarkedOf } from '../lib/unmarked';
 import { NARROW } from '../lib/panels';
 import type { Answer, Project, ProjectSummary } from '../types/contract';
 import { Button, Dialog, IconButton, Menu } from '../ui';
@@ -14,6 +16,9 @@ import { CourseName } from './common/CourseName';
 
 /** 検索の突き合わせ用。macOS のファイル名（濁点が分かれた形）と、全角・半角の違いを吸収する */
 const searchKey = (text: string) => text.normalize('NFKC').toLowerCase();
+
+/** ファイルの名前でも、画面に出ている名前でも探せる */
+const answerKey = (a: Answer, all: Answer[]) => searchKey(`${answerLabel(a, all)}\n${screenLabel(a, all)}`);
 
 /** 全部書き出したか、人が「完了にする」を押した案件。下の「完了済み」にたたむ */
 const isDone = (p: ProjectSummary) => p.completed;
@@ -46,38 +51,50 @@ function AnswerRow({ pid, answer: listed }: { pid: string; answer: Answer }) {
   const active = useStudio((s) => s.answerId === listed.id && s.project?.id === pid);
   const openAnswer = useStudio((s) => s.openAnswer);
   const answer = env?.answer ?? listed;
-  const label = useStudio((s) => answerLabel(listed, (s.project?.id === pid ? s.project : s.projectDetails[pid])?.answers ?? []));
+  const label = useStudio((s) => screenLabel(answer, (s.project?.id === pid ? s.project : s.projectDetails[pid])?.answers ?? []));
   const score = env?.score;
+  const correctDrafts = useStudio((s) => s.correctDrafts);
+  const commentDrafts = useStudio((s) => s.commentDrafts);
+  const unsavedDrafts = useStudio((s) => s.unsavedDrafts);
+  const questions = useStudio((s) => assignmentOf(s.project?.id === pid ? s.project : s.projectDetails[pid], answer)?.questions);
+  const unmarked = questions ? unmarkedOf({ correctDrafts, commentDrafts, unsavedDrafts }, pid, answer, questions) : new Set<string>();
+  const open = !!score && (score.provisional || unmarked.size > 0);
   const detecting = answer.layout_status === 'detecting';
   // 手を付けていない答案と、未採点の項目が残る答案は、点を出さない
-  const graded = score && !score.provisional && answer.status !== 'not_started';
+  const graded = score && !open && answer.status !== 'not_started';
   const status = detecting ? '解答欄を探しています' : statusLabel[answer.status].text;
-  const note = score?.provisional && answer.status !== 'not_started' ? `未採点の項目があります（仮の点 ${score.total} / ${score.max_points}）` : '';
+  // 1問でも採点した答案は、右の「合計」と同じ数え方で、残りの数を出す
+  const left = questions ? ungradedQuestions(score, questions, unmarked) : 0;
+  const rest = answer.status !== 'not_started' && left > 0 && left < questions!.length ? `まだ ${left}問` : '未採点';
+  const note = open && answer.status !== 'not_started' ? `未採点の項目があります（仮の点 ${markedTotal(score, unmarked)} / ${score.max_points}）` : '';
   return (
     <li>
       <button type="button" aria-current={active || undefined} title={[label, answer.student.name, status, note].filter(Boolean).join('\n')}
         className={`flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[13px] text-left ${FOCUS} ${active
           ? 'bg-(--t3-row-on) font-medium text-(--t3-ink) shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--t3-line)_70%,transparent)] dark:shadow-none'
-          : 'text-(--t3-muted-on-gray) hover:bg-(--t3-hover)'}`}
+          : 'text-(--t3-muted-on-gray) hover:bg-(--t3-row-hover) hover:text-(--t3-ink)'}`}
         onClick={() => { if (!active) void openAnswer(listed.id, pid); }}>
         <span className="min-w-0 flex-1 truncate">{label}</span>
         {detecting ? <Loader2 size={14} role="img" aria-label={status} className="shrink-0 animate-spin stroke-2" />
-          : <span className="t3-num shrink-0 text-[12px] leading-4 font-normal">{graded ? `${score.total} / ${score.max_points}` : '未採点'}</span>}
+          : <span className="t3-num shrink-0 text-[12px] leading-4 font-normal">{graded ? `${score.total} / ${score.max_points}` : rest}</span>}
       </button>
     </li>
   );
 }
 
+/** その講座を読み込んでから進む。読み込めなかったときに、別の講座を直させない（知らせはストアが出す） */
+async function within(pid: string, run: () => void | Promise<void>) {
+  if (useStudio.getState().project?.id !== pid) await useStudio.getState().openProject(pid);
+  if (useStudio.getState().project?.id === pid) await run();
+}
+/** 答案のない講座だけの入口。答案があれば、上の帯の「答案を足す」 */
+const addTo = (pid: string) => within(pid, () => useStudio.getState().setModal('upload'));
+
 function ProjectMenu({ project, onDelete }: { project: ProjectSummary; onDelete: () => void }) {
   const [at, setAt] = useState<HTMLElement | null>(null);
   const adjusting = useStudio((s) => s.mode === 'adjust' && !!s.answerId && s.project?.id === project.id);
 
-  /** その講座を読み込んでから進む。読み込めなかったときに、別の講座を直させない（知らせはストアが出す） */
-  const inProject = async (run: () => void | Promise<void>) => {
-    if (useStudio.getState().project?.id !== project.id) await useStudio.getState().openProject(project.id);
-    if (useStudio.getState().project?.id === project.id) await run();
-  };
-  const open = (modal: 'upload' | 'assignment') => void inProject(() => useStudio.getState().setModal(modal));
+  const inProject = (run: () => void | Promise<void>) => within(project.id, run);
   /** 枠は答案ごとなので、開いていなければ1つ目の答案を開く */
   const adjust = () => void inProject(async () => {
     const s = useStudio.getState();
@@ -93,9 +110,8 @@ function ProjectMenu({ project, onDelete }: { project: ProjectSummary; onDelete:
         onClick={(e) => setAt(at ? null : e.currentTarget)}><Ellipsis aria-hidden /></IconButton>
       {at && (
         <Menu anchor={at} label={`「${project.name}」の操作`} onClose={() => setAt(null)} items={[
-          { label: '答案を足す', onSelect: () => open('upload') },
-          { label: '設問と配点を直す', onSelect: () => open('assignment') },
-          { label: adjusting ? '枠の調整を終える' : '枠を直す', hint: 'F', disabled: !project.answer_count, onSelect: adjust },
+          { label: '設問と配点を直す', onSelect: () => void inProject(() => useStudio.getState().setModal('assignment')) },
+          { label: adjusting ? '枠を直すのを終える' : '枠を直す', hint: 'F', disabled: !project.answer_count, onSelect: adjust },
           { label: project.completed ? '作業中に戻す' : '完了にする', onSelect: () => void setCompleted(project, !project.completed) },
           'line',
           { label: '削除…', onSelect: onDelete },
@@ -118,7 +134,7 @@ function ProjectItem({ summary, query, twin, onDelete }: { summary: ProjectSumma
   // 案件名が当たれば中身はそのまま、答案名だけが当たれば当たった答案を開いて見せる
   const nameHit = !query || searchKey(summary.name).includes(query);
   const hits = nameHit || !detail ? null
-    : detail.answers.filter((a) => searchKey(answerLabel(a, detail.answers)).includes(query));
+    : detail.answers.filter((a) => answerKey(a, detail.answers).includes(query));
   const expanded = hits ? hits.length > 0 && closedFor !== query : stored;
   const answers = hits ?? detail?.answers;
 
@@ -166,7 +182,9 @@ function ProjectItem({ summary, query, twin, onDelete }: { summary: ProjectSumma
       {expanded && (
         <ul className="flex flex-col gap-0.5 py-0.5 pl-2.5">
           {answers?.map((a) => <AnswerRow key={a.id} pid={pid} answer={a} />)}
-          {detail && !detail.answers.length && <li className={NOTE}>答案はまだありません</li>}
+          {detail && !detail.answers.length && (
+            <li><Button size="small" variant="ghost" className="text-[12px]!" onClick={() => void addTo(pid)}><Plus aria-hidden />答案を足す</Button></li>
+          )}
           {!detail && <li className={NOTE}>読み込んでいます…</li>}
         </ul>
       )}
@@ -245,7 +263,7 @@ function useSearchDetails(searching: boolean, projects: ProjectSummary[]) {
 function SectionToggle({ label, count, open, onClick }: { label: string; count: number; open: boolean; onClick: () => void }) {
   return (
     <button type="button" aria-expanded={open} onClick={onClick}
-      className={`flex h-8 w-full shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-[12px] text-(--t3-muted-on-gray) hover:bg-(--t3-hover) ${FOCUS}`}>
+      className={`flex h-8 w-full shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-[12px] text-(--t3-muted-on-gray) hover:bg-(--t3-row-hover) hover:text-(--t3-ink) ${FOCUS}`}>
       <span className="flex-1 truncate">{label}</span>
       <span className="t3-num">{count}</span>
       <ChevronRight size={14} aria-hidden className={`shrink-0 stroke-2 transition-transform ${open ? 'rotate-90' : ''}`} />
@@ -272,7 +290,7 @@ export function LeftSidebar() {
   const hasHit = useStudio((s) => !query || projects.some((p) => {
     if (searchKey(p.name).includes(query)) return true;
     const answers = (s.project?.id === p.id ? s.project : s.projectDetails[p.id])?.answers ?? [];
-    return answers.some((a) => searchKey(answerLabel(a, answers)).includes(query));
+    return answers.some((a) => answerKey(a, answers).includes(query));
   }));
 
   const active = projects.filter((p) => !isDone(p));
@@ -298,7 +316,7 @@ export function LeftSidebar() {
   return (
     <nav aria-label="講座と答案" className="flex h-full w-full flex-col bg-(--t3-sidebar)">
       <div className="flex h-13 shrink-0 items-center gap-1 px-3">
-        <IconButton label="一覧をしまう" shortcut={/Mac/.test(navigator.platform) ? '⌘B' : 'Ctrl B'} onClick={() => toggleSidebar(false)}><PanelLeftClose aria-hidden /></IconButton>
+        <IconButton label="一覧を閉じる" shortcut={/Mac/.test(navigator.platform) ? '⌘B' : 'Ctrl B'} onClick={() => toggleSidebar(false)}><PanelLeftClose aria-hidden /></IconButton>
         <button type="button" title="ホームへ" className={`ml-1 min-w-0 cursor-pointer truncate rounded-md font-medium ${FOCUS}`} onClick={goHome}>Tensaku Studio</button>
       </div>
 

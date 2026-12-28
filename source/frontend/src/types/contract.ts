@@ -106,6 +106,8 @@ export interface Answer {
   legacy: Legacy;
   /** 人がつかんで動かした赤入れ */
   nudges: Nudge[];
+  /** 人が「正しい」（○）とした減点の設問の番号 */
+  correct: string[];
 }
 export interface Nudge {
   /** 記号と点・その問の説明・別の空きへ続いた説明 */
@@ -289,6 +291,8 @@ export interface Where {
   field_id: string | null;
   /** カーソルを入れる入力欄（枠にも指摘にも結ばれない物だけ） */
   focus_key?: FocusKey | null;
+  /** 下線が重なっている、もう1つの指摘 */
+  other_issue_id?: string | null;
 }
 export interface Check {
   code: string;
@@ -305,6 +309,10 @@ export interface AnswerEnvelope {
   checks: Check[];
   can_undo: boolean;
   can_redo: boolean;
+  /** ⌘Z で戻る変更を保存する前の、答案の版。書きかけと、どちらが後かを比べる */
+  undo_revision: number | null;
+  /** ⇧⌘Z でやり直す変更を、元に戻した時の版 */
+  redo_revision: number | null;
 }
 export interface ApiError {
   code: string;
@@ -352,6 +360,8 @@ export interface QuestionInput {
   deduction_cap: number | null;
   sections: SectionInput[];
   items: RubricItemInput[];
+  /** 保存してある設問の番号。番号を変えた時に、付けた物を引き継ぐ。省くと、同じ番号の設問とみなす */
+  was?: string | null;
 }
 export interface SectionInput {
   id: string;
@@ -363,6 +373,8 @@ export interface RubricItemInput {
   label: string;
   points: number;
   section_id: string | null;
+  /** 保存してある項目の番号 */
+  was?: string | null;
 }
 export interface ProjectCreate {
   name: string;
@@ -436,6 +448,16 @@ export interface SnapAdjustRequest {
   spans: AdjustSpan[];
   snap_to_ink: boolean;
 }
+export interface LetterSpan {
+  line: number;
+  chars: CharRange;
+}
+/** 打った文の字の番号で、指摘の下線を決め直す */
+export interface SnapLettersRequest {
+  issue_id: string;
+  field_id: string;
+  spans: LetterSpan[];
+}
 export interface TextCandidate {
   text: string;
   source: TextSource;
@@ -463,10 +485,17 @@ export interface LineUnits {
   units: XRange[];
   atoms: XRange[];
 }
+/** 手書きの1行を切り抜く左右。解答欄の枠の外まで書いた字も入る */
+export interface RowExtent {
+  field_id: string;
+  line: number;
+  x: XRange;
+}
 export interface PageUnits {
   page: number;
   ocr_pending: boolean;
   lines: LineUnits[];
+  extents: RowExtent[];
 }
 
 // ---- 指摘・採点・文 ----
@@ -499,6 +528,12 @@ export interface JudgementInput {
 }
 export interface JudgementsPut {
   judgements: JudgementInput[];
+}
+export interface CorrectPut {
+  question_ids: string[];
+  on: boolean;
+  /** 前の版がブラウザに覚えていた ○ の引き継ぎ。元に戻す対象にせず、答案の版も変えない */
+  carried?: boolean;
 }
 export interface CommentInput {
   question_id: string;
@@ -535,6 +570,22 @@ export interface NextPageAnswer {
   page: number;
   title: Box;
   answer: Box | null;
+  runs: NextPageRun[];
+}
+/** 文字で刷った「あなたの答案」の、続いた字。start は打った行の何字目からか、edges は字の境目（字の数 + 1） */
+export interface NextPageRun {
+  field_id: string;
+  line: number;
+  start: number;
+  y0: number;
+  y1: number;
+  edges: number[];
+}
+/** 別紙の最後の「合計得点」の点の数字の場所と、地の色。まだ採点していない設問がある間、画面で隠す */
+export interface NextPageTotal {
+  page: number;
+  box: Box;
+  paper: string;
 }
 export interface ReadLine {
   field_id: string;
@@ -555,6 +606,7 @@ export interface Build {
   marks: Record<string, string>;
   mark_boxes: MarkBox[];
   next_page: NextPageAnswer[];
+  next_total: NextPageTotal | null;
   error: ApiError | null;
   created_at: string;
   finished_at: string | null;

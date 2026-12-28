@@ -4,11 +4,12 @@
  */
 import { create } from 'zustand';
 import { api, ApiRequestError, createBuildRequester, toApiRequestError } from '../api/client';
+import { whyUnreadable } from '../lib/readablePdf';
 import { probeServer, whenServerUp } from '../api/events';
 import type {
   Answer, AnswerEnvelope, AnswerPatch, BuildState, CommentInput, ExportJob, ExportRequest, Field,
   FieldEditInput, FieldRole, Health, Issue, IssueCategory, IssueKind, IssuePatch, IssueText,
-  ItemResult, Nudge, OverallComment, PageUnits, Point, Project, ProjectCreate, ProjectSummary, Question,
+  ItemResult, LetterSpan, Nudge, OverallComment, PageUnits, Point, Project, ProjectCreate, ProjectSummary, Question,
   SampleInfo, Settings, SheetTemplate, SnapResponse, Target, Box, AssignmentInput,
 } from '../types/contract';
 import { composeOnAnswer } from '../lib/onAnswer';
@@ -18,9 +19,12 @@ import { loadUnsaved, saveUnsaved } from './unsaved';
 import { boxAround, nearestQuestion } from '../lib/outsideField';
 import { between } from '../lib/panels';
 import { findingLoss, judgedLoss, type JudgementDraft } from '../lib/paperScore';
-import { initialSection, needsSection, rememberSection } from '../lib/sectionMemory';
+import { initialSection, needsSection, rememberSection, renumberSections } from '../lib/sectionMemory';
+import { newNumbers, renumberDraft, renumberInk, type NewNumbers } from '../lib/newNumbers';
 import { loadPlace, watchPlace, type Place } from './lastPlace';
-import { answerToResume, rememberSeen, seenPage } from './resume';
+import { answerToResume, questionToResume, rememberSeen, renumberSeen, seenPage } from './resume';
+import { dropOldCorrect, loadOldCorrect } from './correct';
+import { JUMP_TO_QUESTION, changedPlace } from '../lib/changedPlace';
 
 export type CanvasMode = 'annotate' | 'adjust';
 export type Theme = 'system' | 'light' | 'dark';
@@ -150,6 +154,8 @@ export interface Toast {
   message: string;
   detail?: string;
   action?: { label: string; run: () => void };
+  /** 「元に戻す」が、いちばん新しい変更を戻すだけの知らせ。次に何か変えたら、違う物を戻してしまうので消す */
+  latestOnly?: boolean;
 }
 
 /** なぞった直後の、まだ保存していない指摘 */
@@ -175,6 +181,8 @@ export interface PendingIssue {
   auto?: boolean;
   /** 枠の外をなぞって、この指摘のために足した枠。何も書かずにやめたら、枠も消す */
   madeFieldId?: string;
+  /** 最後に書いた時の、答案の版。元に戻す順番を、保存した変更と比べるのに使う */
+  at?: number;
 }
 
 /** 保存済みの指摘を開いた直後は、数字キーなどの1打で点を書き換えない */
@@ -224,6 +232,10 @@ interface State {
   notesOpen: boolean;
   /** 右のカードで開いている設問（短評・項目の点） */
   cardQuestionId: string | null;
+  /** 保存の返事を待つ間の、減点の設問の「正しい」（案件/答案/設問 → 付けた・外した） */
+  correctDrafts: Record<string, boolean>;
+  /** 設問を開いた回数。指摘を閉じて設問が替わっただけの時は増えない */
+  questionAsks: number;
   /** 赤入れを隠して、生徒の字だけを見ているか */
   inkHidden: boolean;
   mode: CanvasMode;
@@ -233,6 +245,8 @@ interface State {
   selectedIssueId: string | null;
   pending: PendingIssue | null;
   activeQuestionId: string | null;
+  /** 開いている設問が替わるか、同じ設問を押し直すたびに進む。解答解説を、その問へ動かす合図 */
+  questionTurn: number;
   selectedFieldId: string | null;
   creatingField: { role: FieldRole; question_id: string | null } | null;
   focusRequest: { target: 'score' | 'corrected'; nonce: number };
@@ -258,12 +272,18 @@ interface State {
   connection: Connection;
   /** つなぎ直した回数。通知（SSE）の張り直しに使う */
   reconnects: number;
+  /** 枠探しの本当の進み（0〜1・答案ごと）。リンク版だけが、ページごと・行ごとに送ってくる */
+  layoutShare: Record<string, number>;
   toasts: Toast[];
   modal: ModalName;
   builds: Record<string, BuildState>;
   buildError: Record<string, string>;
   /** 答案の紙に重ねる、返却PDFと同じ赤入れ。id は組版の番号 */
   inks: Record<string, { id: string; ink: Ink }>;
+  /** 最後に組版を頼んだ時の、答案の版 */
+  builtRevisions: Record<string, number>;
+  /** 新しい絵を待っている、続きのページの数 */
+  pagesLoading: number;
   exportJob: ExportJob | null;
 
   /** 左の一覧がいま出ているか（狭い窓では、覚えている開け閉めと違うことがある） */
@@ -322,7 +342,8 @@ interface Actions {
   setOutsideQuestion(questionId: string): void;
   dismissOutside(): void;
   /** 作った後の課題を直す。点と確認が変わるので、手元の答案も取り直す */
-  updateAssignment(assignmentId: string, body: AssignmentInput): Promise<boolean>;
+  /** 直せなければ、その理由を返す（直した窓の中に出す） */
+  updateAssignment(assignmentId: string, body: AssignmentInput): Promise<string | null>;
   deleteProject(): Promise<void>;
   deleteAnswer(aid: string): Promise<void>;
 
@@ -330,6 +351,8 @@ interface Actions {
   setPdfView(key: PdfViewKey, view: PdfView): void;
   openNotes(open: boolean): void;
   openQuestion(id: string | null): void;
+  /** 減点の設問を「正しい」とする・取り消す */
+  markCorrect(questionId: string, on: boolean): void;
   toggleInk(hidden?: boolean): void;
   setMode(mode: CanvasMode): void;
   toggleFocus(on?: boolean): void;
@@ -353,7 +376,8 @@ interface Actions {
   addAnotherOnPending(): void;
   adjustTarget(issueId: string, target: Target, snapToInk: boolean): Promise<void>;
   /** 別紙に文で刷る答案の、下線の範囲を字で決める。紙の答案の下線は動かない */
-  underlineText(issueId: string, line: number, chars: [number, number]): Promise<void>;
+  /** 打った文の中の範囲へ、指摘の下線を動かす。保存できなければ false */
+  underlineText(issueId: string, fieldId: string, spans: LetterSpan[]): Promise<boolean>;
   selectIssue(id: string | null, jump?: boolean, guard?: boolean): void;
   bumpKeyGuard(): void;
   unlockKeys(): void;
@@ -458,8 +482,16 @@ let openSeq = 0;
 let snapSeq = 0;
 let connectionSeq = 0;
 let restoredTimer: number | undefined;
+/** ○ を付けた・外した、最後の要求 */
+const correctSent = new Map<string, object>();
 /** いま送っている新しい指摘（二重に送らない。書き出しの前などは、終わるまで待つ） */
 const creating = new Map<string, Promise<void>>();
+/** 答案ごとの、サーバーの履歴に入らない操作（点のない書きかけを消した・元に戻した）。at はその時の答案の版 */
+interface DraftStep { at: number; draft: PendingIssue; removed: boolean }
+const draftUndo = new Map<string, DraftStep[]>();
+const draftRedo = new Map<string, DraftStep[]>();
+const pushStep = (map: Map<string, DraftStep[]>, key: string, step: DraftStep) => map.set(key, [...(map.get(key) ?? []), step]);
+const dropStep = (map: Map<string, DraftStep[]>, key: string, step: DraftStep) => map.set(key, (map.get(key) ?? []).filter((x) => x !== step));
 /** 書いてから消した指摘（「元に戻す」で戻れるので、足した枠は消さない） */
 const keptFields = new Set<string>();
 
@@ -550,6 +582,10 @@ export const useStudio = create<Studio>()((set, get) => {
     again?: () => void,
   ): Promise<boolean> => {
     const key = keyOf(pid, aid);
+    if (repeatable) {
+      draftRedo.delete(key);
+      if (get().toasts.some((t) => t.latestOnly)) set((s) => ({ toasts: s.toasts.filter((t) => !t.latestOnly) }));
+    }
     const run = async (): Promise<boolean> => {
       beginSave();
       // 通信が切れた要求は、返事だけが届かず反映されていることがある
@@ -601,6 +637,14 @@ export const useStudio = create<Studio>()((set, get) => {
     const next = (queues.get(key) ?? Promise.resolve()).then(run, run);
     queues.set(key, next);
     return next;
+  };
+
+  /** 打ったばかりで、まだ送っていない文を先に送る。後から押した物が、元に戻す順番で先にならないように */
+  const sendTyped = () => {
+    const waiting = [...debounced.values()];
+    for (const d of waiting) window.clearTimeout(d.timer);
+    debounced.clear();
+    waiting.forEach((d) => void d.run());
   };
 
   const sendIssueText = (pid: string, aid: string, issueId: string) => {
@@ -711,6 +755,7 @@ export const useStudio = create<Studio>()((set, get) => {
     if (creating.has(id) || !first || first.deduction === null) return;
     markDraft(key, id, { saving: true, chosen: true });
     let sent: PendingIssue | null = null;
+    sendTyped();
     const create = enqueue(pid, aid, async (revision) => {
       // 前の送信が届いていたら、作り直さない（直した分は、このあとの差分で送る）
       if (onServer()) return;
@@ -811,6 +856,7 @@ export const useStudio = create<Studio>()((set, get) => {
   const patchIssueById = (id: string, patch: IssuePatch): Promise<boolean> => {
     const c = current();
     if (!c) return Promise.resolve(false);
+    sendTyped();
     return enqueue(c.pid, c.aid, (revision) => api.patchIssue(c.pid, c.aid, revision, id, patch));
   };
 
@@ -874,6 +920,8 @@ export const useStudio = create<Studio>()((set, get) => {
     const question = c.assignment?.questions.find((q) => q.id === questionId);
     const used = new Set(c.answer.issues.map((i) => i.item_id));
     const free = question?.items.filter((i) => !used.has(i.id)) ?? [];
+    // まだ点のない項目。得点欄や右の欄で、先に点だけ付けた項目は除く
+    const open = free.filter((i) => !(get().judgementDrafts[`${c.key}/${i.id}`] ?? c.answer.judgements.find((j) => j.item_id === i.id))?.result);
     // 先に × を付けてある項目が1つだけなら、その説明を書くつもりとみなす
     const wrong = question?.method === '減点' ? [] : free.filter((i) => lossOf(c.key, question, c.answer, i.id) !== null);
     const blank = !!question && field?.content === '空欄';
@@ -883,7 +931,7 @@ export const useStudio = create<Studio>()((set, get) => {
     // まだ使っていない項目が1つだけ（項目が1つの設問では、2か所目も同じ項目）なら、選ぶ手間を省く
     const itemId = whole ? question.items[0]?.id ?? null
       : question && question.method !== '減点'
-        ? (question.items.length === 1 ? question.items[0].id : free.length === 1 ? free[0].id : wrong.length === 1 ? wrong[0].id : null)
+        ? (question.items.length === 1 ? question.items[0].id : free.length === 1 ? free[0].id : wrong.length === 1 ? wrong[0].id : !wrong.length && open.length === 1 ? open[0].id : null)
         : null;
     const sectionId = question ? initialSection(c.pid, c.answer, question, field) : null;
     // 説明を書かずに離れたら指摘は残らず、付けてある × がそのまま残る
@@ -972,6 +1020,7 @@ export const useStudio = create<Studio>()((set, get) => {
   /** 取り込みの途中の登録。読めなくても、答案の取り込みは続ける */
   const tryAnswerKey = async (pid: string, assignmentId: string, file: File | null | undefined) => {
     if (!file) return;
+    set({ busy: '解答解説を取り込んでいます…' });
     try {
       await putAnswerKey(pid, assignmentId, file);
     } catch (e) {
@@ -984,11 +1033,20 @@ export const useStudio = create<Studio>()((set, get) => {
     }
   };
 
+  /** 受け取れない答案があれば、案件や課題を作る前に止める */
+  const refuseUnreadable = async (files: File[]) => {
+    for (const file of files) {
+      const why = await whyUnreadable(file);
+      if (why) throw new ApiRequestError(422, { code: 'PDF_INVALID', message: `${file.name}: ${why}`, fix: '', where: null, current_revision: null });
+    }
+  };
+
   const uploadInto = async (pid: string, assignmentId: string, files: File[]) => {
+    set({ busy: '答案を取り込んでいます…' });
     const added = await api.uploadAnswers(pid, assignmentId, files);
     await get().refreshProjects();
     await openImported(pid, added[0]?.id);
-    get().toast({ tone: 'success', message: `${added.length}件の答案を取り込みました。`, detail: '解答欄の枠を検出しています。' });
+    get().toast({ tone: 'success', message: `${added.length}件の答案を足しました。`, detail: '解答欄の枠を検出しています。' });
   };
 
   /** 再読み込み前の控えを片付けて送る。消えた答案の分は捨て、伏せて残した対象の語句は読み直す */
@@ -1048,8 +1106,9 @@ export const useStudio = create<Studio>()((set, get) => {
     }
     watchPlace(useStudio);
     useStudio.subscribe((s, old) => {
-      if (s.page === old.page && s.answerId === old.answerId) return;
-      if (s.project && s.answerId) rememberSeen(s.project.id, s.answerId, s.page);
+      if (s.page === old.page && s.answerId === old.answerId && s.activeQuestionId === old.activeQuestionId) return;
+      // 設問が決まるのは、開き終えた時。それまでの仮のページは控えない
+      if (s.project && s.answerId && s.activeQuestionId) rememberSeen(s.project.id, s.answerId, s.page, s.activeQuestionId);
     });
   };
 
@@ -1066,11 +1125,152 @@ export const useStudio = create<Studio>()((set, get) => {
       ]);
       // 起動はホーム。答案を開くのは、同じ窓の再読み込みで、開いていた所へ戻るときだけ
       set({ projects, samples, settings, health, booted: true });
+      void carryCorrect(projects);
       void reopen(place, last);
       void restoreUnsaved();
     } catch (e) {
       set({ booted: true, offline: toApiRequestError(e) });
     }
+  };
+
+  /** 前の版がこのブラウザに覚えていた ○ を、答案のデータへ移す。答案がもうなければ捨て、届かなければ次の起動でまた試す */
+  const carryCorrect = async (projects: ProjectSummary[]) => {
+    const found = new Map<string, Project | null | undefined>();
+    for (const [key, ids] of Object.entries(loadOldCorrect())) {
+      const [pid, aid] = key.split('/');
+      if (!found.has(pid)) found.set(pid, projects.some((p) => p.id === pid) ? await api.getProject(pid).catch(() => undefined) : null);
+      const project = found.get(pid);
+      if (project === undefined) continue;
+      const answer = project?.answers.find((a) => a.id === aid);
+      const own = assignmentOf(project, answer)?.questions.filter((q) => q.method === '減点' && ids.includes(q.id)).map((q) => q.id) ?? [];
+      if (answer && own.length) {
+        const env = await api.putCorrect(pid, aid, answer.revision, { question_ids: own, on: true, carried: true }).catch(() => null);
+        if (!env) continue;
+        applyEnvelope(pid, env);
+      }
+      dropOldCorrect(key);
+    }
+  };
+
+  /** 変わった設問へ動いて見せる。講評・氏名だけが変わった時は、その欄を開く */
+  const showQuestion = (questionId: string) => {
+    get().setActiveQuestion(questionId);
+    // 講評の欄が開いたままだと、右の欄だけ、戻った設問が見えない
+    if (get().notesOpen) set({ notesOpen: false, cardQuestionId: questionId });
+    window.dispatchEvent(new CustomEvent(JUMP_TO_QUESTION, { detail: questionId }));
+  };
+  const showChange = (key: string, before: Answer) => {
+    const c = current();
+    if (c?.key !== key) return;
+    const place = changedPlace(before, c.answer, c.assignment?.questions ?? []);
+    const active = get().activeQuestionId;
+    const id = active && place.questions.includes(active) ? active : place.questions[0];
+    if (id) showQuestion(id);
+    else if (place.notes && !get().notesOpen) get().openNotes(true);
+  };
+
+  /** いま元に戻せる・やり直せる、サーバーの履歴にない操作のうち、いちばん新しい物。点のない書きかけは、書いたこと自体が1つの操作 */
+  const latestDraftStep = (key: string, way: 'undo' | 'redo'): DraftStep | undefined => {
+    const onServer = (id: string) => !!get().envelopes[key]?.answer.issues.some((i) => i.id === id);
+    const steps = ((way === 'undo' ? draftUndo : draftRedo).get(key) ?? []).filter((x) => !onServer(x.draft.id));
+    const written = way === 'undo'
+      ? (get().unsavedDrafts[key] ?? []).filter((d) => !creating.has(d.id) && !onServer(d.id)).map((draft): DraftStep => ({ at: draft.at ?? -1, draft, removed: false }))
+      : [];
+    return [...written, ...steps].reduce<DraftStep | undefined>((a, b) => (!a || b.at >= a.at ? b : a), undefined);
+  };
+
+  /** 書きかけを出す・しまう。way の向きに1つ進み、反対の向きに積む */
+  const stepDraft = (key: string, way: 'undo' | 'redo', step: DraftStep, at: number) => {
+    const put = step.removed === (way === 'undo');
+    dropStep(way === 'undo' ? draftUndo : draftRedo, key, step);
+    // 消したのを戻した時は、書いた時の順番のまま。やり直した時は、いま書いた物とみなす
+    if (put) set((s) => ({ unsavedDrafts: withDraft(s.unsavedDrafts, key, { ...step.draft, saving: false, resumed: true, ...(way === 'redo' ? { at } : {}) }) }));
+    else {
+      keptFields.add(step.draft.id);
+      set((s) => ({ unsavedDrafts: withoutDraft(s.unsavedDrafts, key, step.draft.id) }));
+    }
+    // やり直して出した書きかけは、それ自体が「元に戻せる物」なので、積まない
+    if (way === 'undo') pushStep(draftRedo, key, { ...step, at });
+    else if (!put) pushStep(draftUndo, key, { ...step, at });
+  };
+
+  /** 元に戻す・やり直す。書きかけとサーバーの履歴を、した順にたどる。続けて押されても1つずつ順に決める */
+  const step = async (way: 'undo' | 'redo') => {
+    const c = current();
+    if (!c) return;
+    // 語を合わせている間・なぞっただけ・枠の外の確かめ待ちなら、それをやめるだけ。前にした物は戻さない
+    const { isSnapping, outside, pending } = get();
+    if (way === 'undo' && (isSnapping || outside || (pending && !hasContent(pending)))) {
+      snapSeq++;
+      set({ isSnapping: false, outside: null });
+      get().leaveFinding();
+      return;
+    }
+    get().leaveFinding();
+    set((s) => ({ toasts: s.toasts.filter((t) => t.action?.label !== '元に戻す') }));
+    await get().flushDrafts();
+    let before: Answer | null = null;
+    let drafted: string | null = null;
+    await enqueue(c.pid, c.aid, async (revision) => {
+      const env = get().envelopes[c.key]!;
+      const at = (way === 'undo' ? env.undo_revision : env.redo_revision) ?? null;
+      const own = latestDraftStep(c.key, way);
+      if (own && (at === null || own.at > at)) {
+        stepDraft(c.key, way, own, revision);
+        drafted = own.draft.question_id;
+        return;
+      }
+      if (at === null) return;
+      before = env.answer;
+      return api[way](c.pid, c.aid, revision);
+    }, false);
+    set({ units: {} });
+    if (before) showChange(c.key, before);
+    else if (drafted && current()?.key === c.key) showQuestion(drafted);
+  };
+
+  /** 設問の番号が変わったら、この画面だけにある物（書きかけ・開いている設問・覚えている区分）も新しい番号へ移す */
+  const renumber = (pid: string, assignmentId: string, keys: string[], to: NewNumbers, body: AssignmentInput) => {
+    const moved = <T,>(map: Record<string, T>, name: (id: string) => string | null, change: (v: T, id: string) => T = (v) => v) =>
+      Object.fromEntries(Object.entries(map).flatMap(([k, v]) => {
+        const key = keys.find((x) => k.startsWith(`${x}/`));
+        if (!key) return [[k, v]];
+        const id = name(k.slice(key.length + 1));
+        return id ? [[`${key}/${id}`, change(v, id)]] : [];
+      }));
+    const drafts = (list: PendingIssue[]) => list.flatMap((d) => renumberDraft(d, to, body) ?? []);
+    for (const map of [draftUndo, draftRedo]) {
+      for (const key of keys) {
+        const steps = map.get(key);
+        if (steps) map.set(key, steps.flatMap((x) => { const draft = renumberDraft(x.draft, to, body); return draft ? [{ ...x, draft }] : []; }));
+      }
+    }
+    renumberSections(pid, assignmentId, to.question);
+    renumberSeen(pid, keys.map((k) => k.slice(pid.length + 1)), to.question);
+    set((s) => ({
+      unsavedDrafts: Object.fromEntries(Object.entries(s.unsavedDrafts).map(([k, list]) => [k, keys.includes(k) ? drafts(list) : list])),
+      commentDrafts: moved(s.commentDrafts, to.question, (v, id) => ({ ...v, question_id: id })),
+      correctDrafts: moved(s.correctDrafts, to.question),
+      judgementDrafts: moved(s.judgementDrafts, to.item),
+      inks: Object.fromEntries(Object.entries(s.inks).map(([k, x]) => [k, keys.includes(k) ? { ...x, ink: renumberInk(x.ink, to) } : x])),
+      ...(s.answerId && keys.includes(keyOf(pid, s.answerId)) ? {
+        pending: s.pending && renumberDraft(s.pending, to, body),
+        activeQuestionId: s.activeQuestionId && to.question(s.activeQuestionId),
+        cardQuestionId: s.cardQuestionId && to.question(s.cardQuestionId),
+      } : {}),
+    }));
+  };
+
+  /** 課題を直した後の、開いている書きかけ。選び直しになった項目・区分と、自動で入る点を、引いた時と同じ決まりで入れ直す */
+  const refreshPending = () => {
+    const p = get().pending;
+    if (!p || p.chosen) return;
+    const again = pendingFromSnap(p.page, p.snap, p.target);
+    if (!again) return;
+    set({ pending: {
+      ...p, item_id: p.item_id ?? again.item_id, section_id: p.section_id ?? again.section_id,
+      ...(p.madeFieldId ? {} : { deduction: again.deduction, auto: again.auto }),
+    } });
   };
 
   /** 消した案件・答案の書きかけは送らない */
@@ -1107,6 +1307,8 @@ export const useStudio = create<Studio>()((set, get) => {
     pdfViews: loadPdfViews(),
     notesOpen: false,
     cardQuestionId: null,
+    correctDrafts: {},
+    questionAsks: 0,
     inkHidden: false,
     mode: 'annotate',
     focus: false,
@@ -1123,6 +1325,7 @@ export const useStudio = create<Studio>()((set, get) => {
     selectedIssueId: null,
     pending: null,
     activeQuestionId: null,
+    questionTurn: 0,
     selectedFieldId: null,
     creatingField: null,
     focusRequest: { target: 'score', nonce: 0 },
@@ -1141,11 +1344,14 @@ export const useStudio = create<Studio>()((set, get) => {
     inflight: 0,
     connection: 'online',
     reconnects: 0,
+    layoutShare: {},
     toasts: [],
     modal: null,
     builds: {},
     buildError: {},
     inks: {},
+    builtRevisions: {},
+    pagesLoading: 0,
     exportJob: null,
 
     init() {
@@ -1271,7 +1477,7 @@ export const useStudio = create<Studio>()((set, get) => {
           .filter((f) => f.role === 'answer' && !f.deleted)
           .sort((a, b) => a.page - b.page || a.box[1] - b.box[1])[0];
         set({
-          activeQuestionId: assignment?.questions[0]?.id ?? null,
+          activeQuestionId: questionToResume(projectId, aid, seen, env.answer.fields, assignment?.questions.map((q) => q.id) ?? []),
           page: seen !== null && seen <= env.answer.page_count ? seen : firstField?.page ?? 1,
         });
       } catch (e) {
@@ -1298,7 +1504,7 @@ export const useStudio = create<Studio>()((set, get) => {
         await get().refreshProjects();
         await openImported(project.id);
         set({ modal: null });
-        get().toast({ tone: 'success', message: 'サンプル案件を読み込みました。', detail: '直したい語を、ざっくりなぞってください。' });
+        get().toast({ tone: 'success', message: 'サンプルを読み込みました。', detail: '直したい語を、ざっくりなぞってください。' });
       } catch (e) {
         get().fail(e);
       } finally {
@@ -1307,9 +1513,12 @@ export const useStudio = create<Studio>()((set, get) => {
     },
 
     async createProject(body, files, answerKey) {
-      set({ busy: '案件を作っています…' });
+      set({ busy: '講座を作っています…' });
+      let made = '';
       try {
+        await refuseUnreadable(files);
         const project = await api.createProject(body);
+        made = project.id;
         const assignment = project.assignments[0];
         if (assignment) await tryAnswerKey(project.id, assignment.id, answerKey);
         if (files.length && assignment) await uploadInto(project.id, assignment.id, files);
@@ -1319,6 +1528,10 @@ export const useStudio = create<Studio>()((set, get) => {
         }
         return true;
       } catch (e) {
+        // 答案を渡せなかった時は、空の案件を残さない
+        if (made && files.length) {
+          await api.getProject(made).then((p) => (p.answers.length ? undefined : api.deleteProject(made))).catch(() => undefined);
+        }
         await get().refreshProjects();
         get().fail(e);
         return false;
@@ -1330,8 +1543,9 @@ export const useStudio = create<Studio>()((set, get) => {
     async addAssignment(body, files, answerKey) {
       const project = get().project;
       if (!project) return false;
-      set({ busy: '課題を追加しています…' });
+      set({ busy: '課題を足しています…' });
       try {
+        await refuseUnreadable(files);
         const next = await api.addAssignment(project.id, project.revision, body);
         const added = next.assignments.find((a) => !project.assignments.some((b) => b.id === a.id));
         set({ project: next });
@@ -1365,16 +1579,21 @@ export const useStudio = create<Studio>()((set, get) => {
 
     async updateAssignment(assignmentId, body) {
       const pid = get().project?.id;
-      if (!pid) return false;
+      if (!pid) return null;
       set({ busy: '保存しています…' });
       try {
         await get().flushDrafts();
         const project = get().project;
-        if (!project || project.id !== pid) return false;
+        const old = project?.assignments.find((a) => a.id === assignmentId);
+        if (!project || !old || project.id !== pid) return null;
+        const to = newNumbers(old, body);
+        const keys = project.answers.filter((a) => a.assignment_id === assignmentId).map((a) => keyOf(pid, a.id));
+        const lost = keys.flatMap((k) => get().unsavedDrafts[k] ?? []).find((d) => !to.question(d.question_id));
+        if (lost) return `問${lost.question_id}は消せません。書きかけの指摘が付いています。その指摘を先に消してください。`;
         const next = await api.updateAssignment(pid, assignmentId, project.revision, body);
-        if (get().project?.id !== pid) return true;
-        // 開いている指摘の区分や項目が、もう無いことがある
-        set({ project: next, units: {}, pending: null });
+        renumber(pid, assignmentId, keys, to, body);
+        if (get().project?.id !== pid) return null;
+        set({ project: next, units: {} });
         await Promise.all(next.answers
           .filter((a) => a.assignment_id === assignmentId && get().envelopes[keyOf(pid, a.id)])
           .map((a) => fetchAnswer(pid, a.id).catch(() => undefined)));
@@ -1382,12 +1601,13 @@ export const useStudio = create<Studio>()((set, get) => {
         if (c?.assignment && !c.assignment.questions.some((q) => q.id === get().activeQuestionId)) {
           set({ activeQuestionId: c.assignment.questions[0]?.id ?? null });
         }
+        refreshPending();
         get().toast({ tone: 'success', message: '設問と配点を直しました。' });
-        return true;
+        return null;
       } catch (e) {
         await get().refreshProject();
-        get().fail(e);
-        return false;
+        const { message, fix } = toApiRequestError(e).error;
+        return [message, fix].filter(Boolean).join(' ');
       } finally {
         set({ busy: null });
       }
@@ -1520,8 +1740,24 @@ export const useStudio = create<Studio>()((set, get) => {
 
     openQuestion(id) {
       if (id) get().leaveFinding();
-      set({ cardQuestionId: id, ...(id ? { notesOpen: false, mode: 'annotate' as const } : {}) });
+      set((s) => ({ cardQuestionId: id, ...(id ? { notesOpen: false, mode: 'annotate' as const, questionAsks: s.questionAsks + 1 } : {}) }));
       if (id) get().setActiveQuestion(id);
+    },
+
+    markCorrect(questionId, on) {
+      const c = current();
+      if (!c) return;
+      const draftKey = `${c.key}/${questionId}`;
+      sendTyped();
+      set((s) => ({ correctDrafts: { ...s.correctDrafts, [draftKey]: on } }));
+      const sent = {};
+      correctSent.set(draftKey, sent);
+      void enqueue(c.pid, c.aid, (revision) => api.putCorrect(c.pid, c.aid, revision, { question_ids: [questionId], on })).then(() => {
+        // 続けて押し直した分があれば、その返事を待つ
+        if (correctSent.get(draftKey) !== sent) return;
+        correctSent.delete(draftKey);
+        set((s) => ({ correctDrafts: omit(s.correctDrafts, draftKey) }));
+      });
     },
 
     toggleInk(hidden) {
@@ -1772,18 +2008,25 @@ export const useStudio = create<Studio>()((set, get) => {
         const latest = get().pending;
         if (latest?.id === issueId) set({ pending: { ...latest, target: merged } });
         else if (get().unsavedDrafts[c.key]?.some((d) => d.id === issueId)) markDraft(c.key, issueId, { target: merged });
-        else patchIssueById(issueId, { target: merged });
+        else await patchIssueById(issueId, { target: merged });       // 届くまで、紙は動かした形で待つ
       } catch (e) {
         get().fail(e);
       }
     },
 
-    async underlineText(issueId, line, chars) {
+    async underlineText(issueId, fieldId, spans) {
       await get().flushDrafts();        // 打った文を先に送る。字の番号は、保存した文で数える
-      const target = current()?.answer.issues.find((i) => i.id === issueId)?.target;
-      if (!target) return;
-      const spans = target.spans.map((s) => (s.line === line ? { ...s, chars } : s));
-      await patchIssueById(issueId, { target: { ...target, spans, text: '', text_source: null } });
+      const c = current();
+      const before = c?.answer.issues.find((i) => i.id === issueId)?.target;
+      if (!c || !before) return false;
+      try {
+        const target = await api.snapLetters(c.pid, c.aid, { issue_id: issueId, field_id: fieldId, spans });
+        if (get().retargetId === issueId) set({ retargetId: null });
+        return await patchIssueById(issueId, { target: { ...target, mark: before.mark } });
+      } catch (e) {
+        get().fail(e);
+        return false;
+      }
     },
 
     selectIssue(id, jump = true, guard = true) {
@@ -1800,9 +2043,12 @@ export const useStudio = create<Studio>()((set, get) => {
       if (c && leaving && leaving.id !== id) keepAutoPoints(c.pid, c.aid, leaving);
       const issue = c?.answer.issues.find((i) => i.id === id);
       const page = issue ? c?.answer.fields.find((f) => f.id === issue.target.field_id)?.page : undefined;
+      // 閉じたら、いま書いた指摘の設問へ。右の欄に前に開いた設問を残すと、短評を違う設問に書いてしまう
+      const left = id ? null : leaving?.question_id ?? c?.answer.issues.find((i) => i.id === prev)?.question_id;
       set({
         selectedIssueId: id,
         pending: null,
+        ...(left ? { cardQuestionId: left } : {}),
         retargetId: null,
         keyGuard: id && guard ? { id, bumped: 0, another: null } : null,
         ...(id ? { notesOpen: false } : {}),
@@ -1852,10 +2098,12 @@ export const useStudio = create<Studio>()((set, get) => {
       const c = current();
       const field = c?.answer.fields.find((f) => f.role === 'answer' && !f.deleted && f.question_id === id);
       get().leaveFinding();
-      set({
+      set((s) => ({
         activeQuestionId: id,
+        // 右で設問が開いていれば一緒に替える。違う設問に短評を書かせない
+        ...(s.cardQuestionId ? { cardQuestionId: id } : {}),
         ...(jump && field ? { page: field.page } : {}),
-      });
+      }));
     },
 
     chooseDeduction(deduction) {
@@ -2055,7 +2303,11 @@ export const useStudio = create<Studio>()((set, get) => {
         const kept = hasContent(p);
         // 「元に戻す」で指摘が戻れるように、書いてあった指摘の枠は残す
         if (kept) keptFields.add(p.id);
-        set((s) => ({ pending: null, unsavedDrafts: withoutDraft(s.unsavedDrafts, c.key, p.id) }));
+        const writtenAt = get().unsavedDrafts[c.key]?.find((d) => d.id === p.id)?.at;
+        // 送っている途中なら、作る・消すがサーバーの履歴に入る
+        const gone: DraftStep | null = kept && !p.saving && !creating.has(p.id) ? { at: c.answer.revision, draft: { ...p, at: writtenAt }, removed: true } : null;
+        if (gone) pushStep(draftUndo, c.key, gone);
+        set((s) => ({ pending: null, cardQuestionId: p.question_id, unsavedDrafts: withoutDraft(s.unsavedDrafts, c.key, p.id) }));
         if (kept) {
           get().toast({
             tone: 'info',
@@ -2063,7 +2315,8 @@ export const useStudio = create<Studio>()((set, get) => {
             action: {
               label: '元に戻す',
               run: () => {
-                set((s) => ({ unsavedDrafts: withDraft(s.unsavedDrafts, c.key, { ...p, saving: false, resumed: true }) }));
+                if (gone) dropStep(draftUndo, c.key, gone);
+                set((s) => ({ unsavedDrafts: withDraft(s.unsavedDrafts, c.key, { ...p, saving: false, resumed: true, at: writtenAt }) }));
                 if (p.chosen) saveDraft(c.pid, c.aid, p.id);
               },
             },
@@ -2077,34 +2330,32 @@ export const useStudio = create<Studio>()((set, get) => {
       const mark = markOf(c.env.score, issue) || '指摘';
       const draftKey = `${c.key}/${issue.id}`;
       cancelDebounce(`text:${draftKey}`);
-      set((s) => ({ selectedIssueId: null, issueDrafts: omit(s.issueDrafts, draftKey) }));
+      set((s) => ({ selectedIssueId: null, ...(issueId === s.selectedIssueId ? { cardQuestionId: issue.question_id } : {}), issueDrafts: omit(s.issueDrafts, draftKey) }));
+      sendTyped();
+      let from: number | null = null;
       void enqueue(c.pid, c.aid, async (revision) => {
         if (!get().envelopes[c.key]?.answer.issues.some((i) => i.id === issue.id)) return;
+        from = revision;
         return api.deleteIssue(c.pid, c.aid, revision, issue.id);
       }).then((ok) => {
         if (ok) {
+          // すぐ後にほかの変更が続いていたら、「元に戻す」はこの指摘ではなく、その変更を戻してしまう
+          const last = get().envelopes[c.key]?.undo_revision === from;
           get().toast({
             tone: 'info',
             message: '指摘を消しました',
-            action: { label: '元に戻す', run: () => get().undo() },
+            ...(last ? { latestOnly: true, action: { label: '元に戻す', run: () => get().undo() } } : {}),
           });
         }
       });
     },
 
     undo() {
-      const c = current();
-      if (!c || !c.env.can_undo) return;
-      get().leaveFinding();
-      void get().flushDrafts().then(() =>
-        enqueue(c.pid, c.aid, (revision) => api.undo(c.pid, c.aid, revision), false).then(() => set({ units: {} })));
+      void step('undo');
     },
 
     redo() {
-      const c = current();
-      if (!c || !c.env.can_redo) return;
-      get().leaveFinding();
-      void enqueue(c.pid, c.aid, (revision) => api.redo(c.pid, c.aid, revision), false).then(() => set({ units: {} }));
+      void step('redo');
     },
 
     setJudgement(itemId, result, points) {
@@ -2112,6 +2363,7 @@ export const useStudio = create<Studio>()((set, get) => {
       if (!c) return;
       const draftKey = `${c.key}/${itemId}`;
       const draft: JudgementDraft = { result, points };
+      sendTyped();
       set((s) => ({ judgementDrafts: { ...s.judgementDrafts, [draftKey]: draft } }));
       void enqueue(c.pid, c.aid, (revision) =>
         api.putJudgements(c.pid, c.aid, revision, { judgements: [{ item_id: itemId, result, points }] }))
@@ -2174,6 +2426,7 @@ export const useStudio = create<Studio>()((set, get) => {
     moveInk(nudge) {
       const c = current();
       if (!c) return;
+      sendTyped();
       const env = get().envelopes[c.key];
       const nudges = env.answer.nudges.filter((n) => n.kind !== nudge.kind || n.id !== nudge.id);
       if (nudge.dx || nudge.dy) nudges.push(nudge);
@@ -2194,10 +2447,7 @@ export const useStudio = create<Studio>()((set, get) => {
 
     /** 間引き中の入力をすぐ送り、送り終わるまで待つ */
     async flushDrafts() {
-      const waiting = [...debounced.values()];
-      for (const d of waiting) window.clearTimeout(d.timer);
-      debounced.clear();
-      waiting.forEach((d) => void d.run());
+      sendTyped();
       const each = (map: Record<string, unknown>, send: (pid: string, aid: string, rest: string) => unknown) => {
         for (const key of Object.keys(map)) {
           const [pid, aid, ...rest] = key.split('/');
@@ -2235,6 +2485,7 @@ export const useStudio = create<Studio>()((set, get) => {
     async editLayout(edits) {
       const c = current();
       if (!c) return false;
+      sendTyped();
       const ok = await enqueue(c.pid, c.aid, (revision) => api.patchLayout(c.pid, c.aid, revision, { edits }));
       return afterLayoutChange(ok);
     },
@@ -2242,6 +2493,7 @@ export const useStudio = create<Studio>()((set, get) => {
     async confirmLayout(fieldIds) {
       const c = current();
       if (!c) return;
+      sendTyped();
       const ok = await enqueue(c.pid, c.aid, (revision) =>
         api.confirmLayout(c.pid, c.aid, revision, { field_ids: fieldIds }));
       if (afterLayoutChange(ok)) get().toast({ tone: 'success', message: '枠を確かめました。' });
@@ -2290,6 +2542,7 @@ export const useStudio = create<Studio>()((set, get) => {
       const c = current();
       if (!c) return;
       try {
+        const revision = c.answer.revision;
         const build = await api.requestBuild(c.pid, c.aid);
         set((s) => {
           const old = s.builds[c.key];
@@ -2303,6 +2556,7 @@ export const useStudio = create<Studio>()((set, get) => {
               },
             },
             buildError: omit(s.buildError, c.key),
+            builtRevisions: { ...s.builtRevisions, [c.key]: revision },
           };
         });
         await get().refreshBuild();
@@ -2385,6 +2639,8 @@ export const useStudio = create<Studio>()((set, get) => {
         set({ settings: saved, units: {} });
         set({ health: await api.health().catch(() => get().health) });
         get().toast({ tone: 'success', message: '設定を保存しました。' });
+        // 姓と返却の形は、開いている答案の「直す所」と紙の赤入れにも出る
+        if (get().answerId) void get().refreshAnswer().then(() => get().requestBuild());
         return true;
       } catch (e) {
         get().fail(e);
@@ -2402,12 +2658,23 @@ export const useStudio = create<Studio>()((set, get) => {
   };
 });
 
+/* どの道から設問や答案が替わっても、解答解説を動かす合図を出す */
+useStudio.subscribe((s, prev) => {
+  if (s.activeQuestionId !== prev.activeQuestionId || s.answerId !== prev.answerId) useStudio.setState({ questionTurn: s.questionTurn + 1 });
+});
+
 /* 開いている指摘に文か点がある間は、控えに写す。閉じても、答案を移っても、控えは残る */
 useStudio.subscribe((s, prev) => {
   const p = s.pending;
   if (!p || p === prev.pending || !s.project || !s.answerId) return;
   const key = keyOf(s.project.id, s.answerId);
-  if (hasContent(p)) useStudio.setState({ unsavedDrafts: withDraft(s.unsavedDrafts, key, p) });
+  if (hasContent(p)) {
+    // 開いただけでは、書いた順番を変えない
+    const old = s.unsavedDrafts[key]?.find((d) => d.id === p.id);
+    const body = (d: PendingIssue) => [d.text, d.target, d.kind, d.deduction, d.item_id, d.section_id];
+    const at = old && same(body(old), body(p)) ? old.at : s.envelopes[key]?.answer.revision;
+    useStudio.setState({ unsavedDrafts: withDraft(s.unsavedDrafts, key, { ...p, at }) });
+  }
   else if (s.unsavedDrafts[key]?.some((d) => d.id === p.id)) {
     useStudio.setState({ unsavedDrafts: withoutDraft(s.unsavedDrafts, key, p.id) });
   }

@@ -1,9 +1,12 @@
-import type { ComponentProps, ReactNode } from 'react';
+import { useRef, type ComponentProps, type ReactNode } from 'react';
 import { cx } from './cx';
+import { useSteadyScroll } from './steadyScroll';
 
 export interface FloatingCardProps extends ComponentProps<'aside'> {
   /** 下に固定する行（保存の状態と「…」） */
   footer?: ReactNode;
+  /** 上に固定する行（合計・題）。長い一覧を送っても隠れない */
+  head?: ReactNode;
   /** いつも見えている行（講評など）。長い一覧を送っても隠れない */
   pinned?: ReactNode;
   /** 送る中身の下に固定する段。中身の行の位置は、これが出ても変わらない */
@@ -11,10 +14,13 @@ export interface FloatingCardProps extends ComponentProps<'aside'> {
 }
 
 /** 紙の右上に浮くカード。PdfToolbar と同じ position: relative の親に入れる */
-export function FloatingCard({ footer, pinned, below, className, children, ...rest }: FloatingCardProps) {
+export function FloatingCard({ footer, head, pinned, below, className, children, ...rest }: FloatingCardProps) {
+  const list = useRef<HTMLDivElement>(null);
+  useSteadyScroll(list);
   return (
     <aside {...rest} className={cx('t3-card t3-glass', className)}>
-      <div className="t3-scroll">{children}</div>
+      {head != null && <div className="t3-card-head">{head}</div>}
+      <div ref={list} className="t3-card-list t3-scroll">{children}</div>
       {pinned != null && <div className="t3-card-pinned">{pinned}</div>}
       {below != null && <div className="t3-card-below t3-scroll">{below}</div>}
       {footer != null && <div className="t3-card-footer">{footer}</div>}

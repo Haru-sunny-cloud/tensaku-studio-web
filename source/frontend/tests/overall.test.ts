@@ -86,7 +86,7 @@ const wait = (ms: number) => act(async () => { await new Promise((r) => setTimeo
 function seed(title: string) {
   const answer = {
     id: 'a1', assignment_id: 'as1', revision: 1, page_count: 1, layout_status: 'confirmed', status: 'editing', fields: [], issues: [],
-    comments: [{ question_id: '1', title, body: '前の短評です。', legacy: {} }], judgements: [], overall: FIVE,
+    comments: [{ question_id: '1', title, body: '前の短評です。', legacy: {} }], judgements: [], correct: [], overall: FIVE,
     student: { name: '見本 太郎', course: '' }, student_message: '', source_name: '答案01.pdf',
   };
   const question = { id: '1', title: '問1', max_points: 5, method: '減点', question_type: '和訳', prompt: '', model_answer: '', deduction_cap: null, sections: [], items: [] };
@@ -141,6 +141,16 @@ describe('講評と短評のカード', () => {
     await wait(650);
     expect(server.putOverall.mock.calls[0][3]).toEqual({ ...FIVE, mistakes: '冠詞の落としが3つありました。' });
     expect(box('overall-text').value).toBe(shown.replace('2つ', '3つ'));
+  });
+  it('紙で言いかえて刷る言葉を書いた時だけ、欄の下で知らせる', async () => {
+    await open();
+    const note = () => document.querySelector('.t3-card-note')?.textContent ?? '';
+    act(() => useStudio.setState({ settings: { return_form: 'まとめた形' } } as never));
+    expect(note()).toBe('');
+    type(box('overall-text'), '続きのページの例から復習しましょう。');
+    expect(note()).toContain('各問の下の説明');
+    act(() => useStudio.setState({ settings: { return_form: '今の形' } } as never));
+    expect(note()).toBe('');
   });
   it.each([['手で直した題', '手で直した題'], ['', '問1']])('短評は本文だけを直し、題「%s」は「%s」で送る', async (title, sent) => {
     await open(title, 'comment');

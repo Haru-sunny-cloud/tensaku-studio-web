@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import __future__
+import difflib
 import functools
 import hashlib
 import inspect
@@ -33,12 +34,13 @@ from . import answer_picture
 from .fast_engine import speed_up
 from .ink import read_ink
 from .models import (
-    Answer, Assignment, Build, Check, ExportJob, ExportRequest, Field, FocusKey, Issue, MarkBox, NextPageAnswer, OverallComment, OverallMeasure,
-    Project, Question, QuestionComment, Settings, Where,
+    Answer, Assignment, Build, Check, ExportJob, ExportRequest, Field, FocusKey, Issue, MarkBox, NextPageAnswer, NextPageRun, NextPageTotal, OverallComment, OverallMeasure,
+    Project, Question, QuestionComment, Settings, Span, Where,
 )
 from .scoring import (
-    ENGINE_VERSION, UNREAD, UNREAD_LENGTH, Resolved, answer_fields, assign_marks, build_criteria, build_grading, build_targets, compose_on_answer, engine_answer_id,
+    ENGINE_VERSION, UNREAD, UNREAD_LENGTH, Resolved, answer_fields, assign_marks, fields_from_top, build_criteria, build_grading, build_targets, compose_on_answer, engine_answer_id,
     engine_module, engine_score, excess_points, point_mismatches, printed_category, resolve, score_answer, unchanged,
+    unmarked_questions,
 )
 from .settings import ENGINE_DIR, PDF_LOCK, atomic_write, private_dir
 from .storage import Store, find_answer, find_assignment, now, sha256
@@ -58,7 +60,7 @@ FULL_MARK = "正しく書けています。"     # 満点の設問にまとめ�
 CONTINUED = "続きのページを組む"
 # 検出した枠は、番号の字や線の内側ぎりぎり。印が隣の字に触れず、講評が欄いっぱいに入るよう、組む時だけ少し広げる
 SHEET_MARGIN = {"number": (-0.0042, -0.0036, 0.0024, 0.0019), "overall": (-0.0030, -0.0028, 0.0045, 0.0032)}
-ADAPTER_VERSION = b"10"        # Studio 側の組み方（`_adapt` など）を変えたら上げる。前に組んだ返却PDF を使い回さない
+ADAPTER_VERSION = b"15"        # Studio 側の組み方（`_adapt` など）を変えたら上げる。前に組んだ返却PDF を使い回さない
 
 SHEET_ROLES = {"score": "得点欄", "total": "総得点欄", "grader": "添削者欄", "overall": "講評欄", "message": "一言欄",
                "number": "小問番号", "name": "記名欄", "note": "注意書き"}
@@ -109,8 +111,13 @@ def sheet_box(field: Field) -> list[float]:
 def build_reading(assignment: Assignment, answer: Answer) -> dict:
     """`読み取り.json`"""
     fields, sheet = [], []
+    # 別紙の「あなたの答案」は、この順に刷られる。横に並ぶ欄は、上端がわずかに違っても左から
+    ranks = {f.id: n for n, f in enumerate(fields_from_top(answer))}
+
     # エンジンは、設問ごとに最初の小問番号の横へ印を描く。弱い候補を確かな番号より後にする
-    for f in sorted(answer.fields, key=lambda f: f.role == "number" and f.auto is not None and "weak_candidate" in f.auto.reasons):
+    def order(f: Field) -> tuple[bool, int]:
+        return f.role == "number" and f.auto is not None and "weak_candidate" in f.auto.reasons, ranks.get(f.id, -1)
+    for f in sorted(answer.fields, key=order):
         if f.deleted:
             continue
         if f.role == "answer":
@@ -269,9 +276,10 @@ def build_positions(answer: Answer, resolved: Resolved, targets: dict[str, dict]
 def engine_documents(assignment: Assignment, answer: Answer) -> dict[str, bytes]:
     """作業フォルダからの相対パス → 中身。後のファイルが前のファイルの SHA を持つので、この順に作る。"""
     if not assignment.questions:
-        raise StudioError("NO_QUESTIONS", "設問がまだありません。", "課題の設定で設問を足してください。", status=409)
+        raise StudioError("NO_QUESTIONS", "設問がまだありません。", "「設問と配点を直す」で設問を足してください。", status=409)
     resolved = resolve(assignment, answer)
-    targets = build_targets(answer)
+    shown = lines_that_fit(answer)
+    targets = build_targets(shown)
     folder = f"答案/{engine_answer_id(answer.id)}"
     criteria = build_criteria(assignment, resolved)
     criteria["講座"] = printable(criteria["講座"])       # 続きのページの見出しに刷る
@@ -282,7 +290,7 @@ def engine_documents(assignment: Assignment, answer: Answer) -> dict[str, bytes]
     grading_bytes = dump(grading)
     score_bytes = dump(engine_score(assignment, answer, resolved, criteria, grading, sha256(criteria_bytes), sha256(grading_bytes)))
     corrections_bytes = dump(build_corrections(assignment, answer, resolved, targets, sha256(reading_bytes), sha256(grading_bytes)))
-    positions_bytes = dump(build_positions(answer, resolved, targets, sha256(reading_bytes), sha256(corrections_bytes)))
+    positions_bytes = dump(build_positions(shown, resolved, targets, sha256(reading_bytes), sha256(corrections_bytes)))
     return {
         "版.json": dump({"版": "新しい版"}),
         f"課題/{assignment.legacy_id}/基準.json": criteria_bytes,
@@ -441,6 +449,40 @@ def overall_that_fits(answer: Answer) -> OverallComment:
     return cut(low)
 
 
+def overlapping(issues: list[Issue]) -> list[tuple[Issue, Issue]]:
+    """下線が重なって、エンジンが紙全体を止める2つの組。"""
+    lined = [i for i in issues if i.target.type == "spans" and i.target.mark == "underline"]
+
+    def crossed(s, t) -> bool:
+        overlap = min(s.x1, t.x1) - max(s.x0, t.x0)
+        inside = (s.x0 <= t.x0 and t.x1 <= s.x1) or (t.x0 <= s.x0 and s.x1 <= t.x1)
+        return s.line == t.line and overlap > 0.003 and (inside or overlap > min(s.x1 - s.x0, t.x1 - t.x0) / 3)
+    places = lambda i: [(s.line, s.x0, s.x1) for s in i.target.spans]
+    return [(a, b) for n, a in enumerate(lined) for b in lined[n + 1:]
+            if a.target.field_id == b.target.field_id and places(a) != places(b)        # 同じ範囲の2つは、1本の下線に並べて刷る
+            and any(crossed(s, t) for s in a.target.spans for t in b.target.spans)]
+
+
+def lines_that_fit(answer: Answer) -> Answer:
+    """重なった下線を、両方を含む1本にそろえた写し。直すまでの間も、赤入れを紙に出し続けるため（書き出しは SPAN_OVERLAP で止まる）。"""
+    if not overlapping(answer.issues):
+        return answer
+    shown = answer.model_copy(update={"issues": [i.model_copy(deep=True) for i in answer.issues]})
+    groups = {i.id: [i] for i in shown.issues}
+    while pairs := overlapping(shown.issues):
+        a, b = pairs[0]
+        group = groups[a.id] if groups[a.id] is groups[b.id] else groups[a.id] + groups[b.id]
+        rows: dict[int, Span] = {}
+        for span in (s for i in group for s in i.target.spans):
+            row = rows.setdefault(span.line, span.model_copy())
+            chars = (min(row.chars[0], span.chars[0]), max(row.chars[1], span.chars[1])) if row.chars and span.chars else None
+            row.x0, row.x1, row.chars = min(row.x0, span.x0), max(row.x1, span.x1), chars
+        for i in group:
+            groups[i.id] = group
+            i.target = i.target.model_copy(update={"text": "", "spans": [rows[n].model_copy() for n in sorted(rows)]})
+    return shown
+
+
 # エンジンの文の中の、利用者には意味の取れない参照（決まりの番号・手順書の場所など）
 _INTERNAL = re.compile(r"(?:[DR]-\d+(?: 案\w)?|C5 案\d+|手引き ?[^（）・。]*|手順書[^（）・。]*|完成PDFの確認で見る|画像で見る)")
 
@@ -557,24 +599,17 @@ def edit_checks(assignment: Assignment, answer: Answer, settings: Settings) -> l
         if issue.needs_position_check:
             add("POSITION_CHECK_REQUIRED", "stop", "行が変わったので、下線の確認が要ります。", "下線を引き直すか、今の位置で保存してください。", **at)
 
-    lines = [(i, s) for i in answer.issues if i.target.type == "spans" and i.target.mark == "underline" for s in i.target.spans]
-    for n, (a, s) in enumerate(lines):
-        for b, t in lines[n + 1:]:
-            if a.id == b.id or a.target.field_id != b.target.field_id or s.line != t.line:
-                continue
-            if [(x.line, x.x0, x.x1) for x in a.target.spans] == [(x.line, x.x0, x.x1) for x in b.target.spans]:
-                continue        # 同じ範囲の2つは、1本の下線に並べて刷る
-            overlap = min(s.x1, t.x1) - max(s.x0, t.x0)
-            inside = (s.x0 <= t.x0 and t.x1 <= s.x1) or (t.x0 <= s.x0 and s.x1 <= t.x1)
-            if overlap > 0.003 and (inside or overlap > min(s.x1 - s.x0, t.x1 - t.x0) / 3):
-                field = fields.get(a.target.field_id)
-                add("SPAN_OVERLAP", "stop", "2つの指摘の下線が重なっています。", "範囲を分けるか、同じ範囲にそろえてください。",
-                    question_id=a.question_id, issue_id=b.id, field_id=a.target.field_id, page=field.page if field else None)
+    for a, b in overlapping(answer.issues):
+        field = fields.get(a.target.field_id)
+        add("SPAN_OVERLAP", "stop", "2つの指摘の下線が重なっています。", "範囲を分けるか、同じ範囲にそろえてください。",
+            question_id=a.question_id, issue_id=b.id, other_issue_id=a.id, field_id=a.target.field_id, page=field.page if field else None)
 
     out += _glyph_checks(answer, settings.grader_surname)
     if missing := _missing_glyphs(answer.student_message):      # 返却PDF には刷らないので、書き出しは止めない
         add("MISSING_GLYPH", "warn", f"生徒からの一言に刷れない字があります: {' '.join(missing)}",
             "一言は返却 PDF に刷らないので、このまま書き出せます。講評で引くときは、別の字に替えてください。", focus_key="student_comment")
+    if not any(getattr(answer.overall, name).strip() for name, _ in OVERALL_KEYS):
+        add("OVERALL_EMPTY", "warn", "講評が空です。", "答案の講評欄を押すと書けます。")
     if any(f.role == "overall" for f in active):
         size = measure_overall(answer, answer.overall, settings.return_form)
         if size.overflow:
@@ -586,7 +621,7 @@ def edit_checks(assignment: Assignment, answer: Answer, settings: Settings) -> l
 
     names = _Names.of(assignment, answer)
     for question_id, message in point_mismatches(assignment):
-        add("SCORE_WARNING", "warn", message, "課題の設定で配点を確かめてください。このままでも採点はできます。", question_id=question_id)
+        add("SCORE_WARNING", "warn", message, "「設問と配点を直す」で配点を確かめてください。このままでも採点はできます。", question_id=question_id)
     for question_id, issue, message in excess_points(assignment, answer):
         add("INVALID_DEDUCTION", "stop", message, "点か区分を選び直してください。", **(names.at(issue) if issue else {"question_id": question_id}))
     if assignment.questions:
@@ -599,9 +634,12 @@ def edit_checks(assignment: Assignment, answer: Answer, settings: Settings) -> l
         else:
             names.marks = score.marks
             names.issue_of = {mark: i.id for mark, i in _marked(resolve(assignment, answer), answer).items()}
-            owner = {i.id: q.id for q in assignment.questions for i in q.items}
-            for item_id in score.ungraded_item_ids:
-                add("UNGRADED_ITEM", "stop", "まだ採点していない項目があります。", "答案の得点欄の所で、○か×（加点は点）を選んでください。", question_id=owner[item_id])
+            ungraded, unmarked = set(score.ungraded_item_ids), set(unmarked_questions(assignment, answer))
+            for q in assignment.questions:
+                if q.id in unmarked:
+                    add("UNGRADED_ITEM", "stop", "まだ採点していない設問です。", "正しければ、答案の得点欄の所で○を選んでください。", question_id=q.id)
+                for _ in (i for i in q.items if i.id in ungraded):
+                    add("UNGRADED_ITEM", "stop", "まだ採点していない項目があります。", "答案の得点欄の所で、○か×（加点は点）を選んでください。", question_id=q.id)
             ready = [names.from_engine("SCORE_WARNING", w, "点が正しいか確かめてください。") for w in score.warnings
                      if "区分の満点の和が設問の満点を" not in w]        # 配点の合計が合わないことは、上で言ってある
     return [names.label(c) for c in out] + ready
@@ -691,7 +729,7 @@ _STOPS = tuple((re.compile(pattern), *rest) for pattern, *rest in (
     (r"小計の字の置き場がない", "NO_ROOM_FOR_MARK", "得点欄に、小計を書く場所がありません。", "得点欄の枠を確かめてください。"),
     (r"通しのページ番号", "NO_ROOM_FOR_MARK", "用紙の右下に、ページ番号を書く場所がありません。", "右下の余白に書き込みがないか確かめてください。"),
     (r"説明の置き場がない", "NO_ROOM_FOR_MARK", "説明を書く場所がありません。", "説明を短くしてください。"),
-    (r"置き場がない", "NO_ROOM_FOR_MARK", "記号と点数を置く場所がありません。", "指摘の範囲を変えるか、欄全体の指摘にしてください。"),
+    (r"置き場がない", "NO_ROOM_FOR_MARK", "記号と点数を置く場所がありません。", "指摘の範囲を変えるか、答案全体への指摘にしてください。"),
     (r"下線の重なり", "SPAN_OVERLAP", "2つの指摘の下線が重なっています。", "範囲を分けるか、同じ範囲にそろえてください。"),
     (r"講評が欄に入らない", "OVERALL_OVERFLOW", "講評が欄に入りません。", "講評を短くしてください。"),
     (r"講評の字が.*にかかる", "ENGINE_STOP", "講評が、用紙の線にかかります。", "講評欄の枠を確かめてください。"),
@@ -797,23 +835,78 @@ def _mark_boxes(pdf_sizes: list[tuple[float, float]], placement: dict, continued
     return out
 
 
-def _next_page(pdf_sizes: list[tuple[float, float]], continued: dict) -> list[NextPageAnswer]:
+def _printed_letters(page: pymupdf.Page, box: list[float]) -> list[tuple[str, tuple[float, float, float, float], int]]:
+    """箱の中の黒い字（字・場所・行の番号）。記号の赤と、欄の名の灰は除く。"""
+    out = []
+    lines = [line for block in page.get_text("rawdict", clip=pymupdf.Rect(box) + (-1, -1, 1, 1))["blocks"] for line in block.get("lines", [])]
+    for n, line in enumerate(lines):
+        for span in line["spans"]:
+            red, green, blue = pymupdf.sRGB_to_rgb(span["color"])
+            if max(red, green, blue) < 80:
+                out += [(c["c"], c["bbox"], n) for c in span["chars"] if not c["c"].isspace()]
+    return out
+
+
+def _answer_runs(page: pymupdf.Page, box: list[float], fields: list[Field]) -> list[NextPageRun]:
+    """文字で刷った「あなたの答案」の字が、打った文の何行目の何字目か。紙の上でなぞって、下線を直すのに使う。"""
+    typed = [(f.id, n, i, c) for f in fields for n, row in enumerate(f.rows) for i, c in enumerate(printable(row.text or "")) if not c.isspace()]
+    printed = _printed_letters(page, box)
+    w, h = page.rect.width, page.rect.height
+    runs: list[NextPageRun] = []
+    last = None
+    for m in difflib.SequenceMatcher(None, [t[3] for t in typed], [p[0] for p in printed], autojunk=False).get_matching_blocks():
+        for k in range(m.size):
+            (field_id, line, at, _), (_, (x0, y0, x1, y1), row) = typed[m.a + k], printed[m.b + k]
+            run = runs[-1] if runs and last == (field_id, line, row) else None
+            missing = at - run.start - len(run.edges) + 1 if run else 0      # 間の空白
+            if run and (0 < missing <= 3 or missing == 0 and x0 / w - run.edges[-1] < 0.004):      # 間に記号が入った所では分ける
+                run.edges[-1:] = [run.edges[-1] + (x0 / w - run.edges[-1]) * i / max(1, missing) for i in range(missing)] + [x0 / w, x1 / w]
+            else:
+                runs.append(NextPageRun(field_id=field_id, line=line, start=at, y0=y0 / h, y1=y1 / h, edges=[x0 / w, x1 / w]))
+            last = (field_id, line, row)
+    return runs
+
+
+def _next_page(doc: pymupdf.Document, answer: Answer, continued: dict) -> list[NextPageAnswer]:
     """続きのページの、題と「あなたの答案」の場所。画面で押して、題と答案の文を書くのに使う。"""
     out = []
     for page in continued.get("ページ", []):
         number = page["番号"]
-        if not 1 <= number <= len(pdf_sizes):
+        if not 1 <= number <= len(doc):
             continue
-        w, h = pdf_sizes[number - 1]
+        sheet = doc[number - 1]
+        w, h = sheet.rect.width, sheet.rect.height
         part = lambda b: (b[0] / w, b[1] / h, b[2] / w, b[3] / h)
         for box in page.get("箱", []):
             if box["種類"] != "頭":
                 continue
-            answer = (box.get("答案") or {}).get("箱")
+            shown = (box.get("答案") or {}).get("箱")
+            # 1行でも打っていない欄は、手書きの切り抜きで載る
+            fields = [f for f in fields_from_top(answer) if f.question_id == box["設問ID"] and f.content != "空欄" and all(r.text is not None for r in f.rows)]
             x0, y0, x1, y1 = box["箱"]
             out.append(NextPageAnswer(question_id=box["設問ID"], page=number,
-                                      title=part((x0, y0, x1, max(y0 + 8, answer[1] - 16) if answer else y1)), answer=part(answer) if answer else None))
+                                      title=part((x0, y0, x1, max(y0 + 8, shown[1] - 16) if shown else y1)), answer=part(shown) if shown else None,
+                                      runs=_answer_runs(sheet, shown, fields) if shown else []))
     return out
+
+
+def _next_total(doc: pymupdf.Document, originals: int) -> NextPageTotal | None:
+    """別紙の最後の1枚の「合計得点 44/50点」の、44 の場所と、すぐ左の地の色。"""
+    if len(doc) <= originals:
+        return None
+    page = doc[-1]
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            chars = [c for span in line["spans"] for c in span["chars"]]
+            found = re.search(r"合計得点\s*(\d+)/", "".join(c["c"] for c in chars))
+            if not found:
+                continue
+            boxes = [pymupdf.Rect(c["bbox"]) for c in chars[found.start(1):found.end(1)]]
+            x0, y0, x1, y1 = boxes[0].x0, boxes[0].y0, boxes[-1].x1, boxes[0].y1
+            pixel = page.get_pixmap(clip=pymupdf.Rect(x0 - 1.5, y0, x0 - 0.5, y0 + 1), alpha=False).pixel(0, 0)
+            w, h = page.rect.width, page.rect.height
+            return NextPageTotal(page=len(doc), box=(x0 / w, y0 / h, x1 / w, y1 / h), paper="#%02x%02x%02x" % pixel[:3])
+    return None
 
 
 def _is_printed(sentence: str, printed: str) -> bool:
@@ -869,6 +962,8 @@ def _collect(build: Build, assignment: Assignment, answer: Answer, folder: Path,
     with PDF_LOCK, pymupdf.open(folder / "返却.pdf") as doc:
         sizes = [(p.rect.width, p.rect.height) for p in doc]
         printed = "".join(p.get_text() for p in doc)
+        next_total = _next_total(doc, len(doc) - len(continued.get("ページ", [])))
+        next_page = _next_page(doc, answer, continued)
     leaked = UNREAD in printed
     names.marks = {issue_of[k]: v for k, v in placement["記号"].items() if k in issue_of}
     checks, degraded = [], False
@@ -885,12 +980,12 @@ def _collect(build: Build, assignment: Assignment, answer: Answer, folder: Path,
                                   "答案のページにも出したいときは、説明を短くしてください。", answer.id, question_id=m.group(1)))
                for note in placement.get("印", []) if (m := re.match(r"(.+?): 説明の空きがなく", str(note)))]
     waiting = _needs_transcription(answer, continued) if leaked else []
-    checks += [names.label(_check("NEEDS_TRANSCRIPTION", "stop", "別紙に載る答案が、まだ打ち込まれていません。",
+    checks += [names.label(_check("NEEDS_TRANSCRIPTION", "stop", "続きのページに載る答案が、まだ打ち込まれていません。",
                                   "この設問の答案を打ち込むか、説明を短くしてください。", answer.id, question_id=q)) for q in waiting]
     return build.model_copy(update={
         "status": "succeeded", "degraded": degraded, "page_count": len(sizes), "needs_transcription": waiting, "checks": checks,
         "marks": names.marks,
-        "mark_boxes": _mark_boxes(sizes, placement, continued, issue_of), "next_page": _next_page(sizes, continued), "finished_at": now()})
+        "mark_boxes": _mark_boxes(sizes, placement, continued, issue_of), "next_page": next_page, "next_total": next_total, "finished_at": now()})
 
 
 def _failed(build: Build, checks: list[Check]) -> Build:
@@ -947,7 +1042,7 @@ def build_answer(project: Project, answer: Answer, settings: Settings, normalize
     os.utime(root)
     build = _collect(build, assignment, answer, folder, issue_of, settings.grader_surname)
     if build.status == "succeeded":
-        atomic_write(folder / INK_FILE, dump({**read_ink(folder, issue_of), "snapshot": _snapshot(answer)}))
+        atomic_write(folder / INK_FILE, dump({**read_ink(folder, issue_of), "snapshot": _snapshot(lines_that_fit(answer))}))
     _prune_builds(builds_dir, root)
     return BuildOutput(build, folder, folder / "返却.pdf" if build.status == "succeeded" else None)
 

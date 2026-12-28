@@ -3,25 +3,6 @@
 /* dark: は OS ではなく、画面で選んだテーマに従う */
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
-/* 重ね描き用の字体（組版と同じ物をサーバーから受け取る。外へは通信しない） */
-@font-face {
-  font-family: "Tensaku Zen Maru";
-  src: url("/api/v1/assets/ZenMaruGothic-Medium.ttf") format("truetype");
-  font-display: swap;
-}
-@font-face {
-  font-family: "Tensaku Inter";
-  src: url("/api/v1/assets/Inter-Medium.ttf") format("truetype");
-  font-display: swap;
-  unicode-range: U+0250-02FF;
-}
-
-@font-face {
-  font-family: "Tensaku Noto";
-  src: url("/api/v1/assets/NotoSansJP-Medium-%E8%B6%B3%E3%81%97%E3%81%9F%E5%AD%97.ttf") format("truetype");
-  font-display: swap;
-}
-
 /* 画面の色と部品は styles/t3.css にある。ここは土台と、紙の上の物だけ */
 :root {
   color-scheme: light;
@@ -70,6 +51,8 @@
   /* 返却PDFと同じ赤入れ。書き直している文だけ、次の組版が届くまで薄くする */
   .paper-ink text { white-space: pre; user-select: none; pointer-events: none; }
   .paper-ink .is-old { opacity: .3; }
+  .paper-ink.is-building .is-old { animation: paper-breathe 1.6s ease-in-out infinite; }
+  .paper-wait { fill: rgb(24 24 27 / .07); pointer-events: none; animation: paper-breathe 1.6s ease-in-out infinite; }
   .paper-ink rect { fill: transparent; cursor: pointer; }
   .paper-ink rect.is-movable { cursor: grab; }
   .paper-ink rect.is-movable:hover { fill: rgb(24 24 27 / .05); }
@@ -85,6 +68,8 @@
   .drag-rect { fill: rgb(24 24 27 / .05); stroke: var(--paper-muted); stroke-width: .8; stroke-dasharray: 3 2; pointer-events: none; }
   /* 設問の枠は灰色の細い線。青は、なぞった語の薄い色と両端の丸だけ */
   .paper-field-hint { fill: none; stroke: var(--paper-gray); stroke-width: .7; rx: 3; pointer-events: none; }
+  /* 「枠は合っていますか」と聞いている間の枠。用紙の罫線と見分けられるよう、枠を直す時の未確認と同じ色にする */
+  .paper-field-ask { fill: color-mix(in srgb, var(--paper-warn) 6%, transparent); stroke: var(--paper-warn); stroke-width: 1.4; stroke-dasharray: 4 2; rx: 2; pointer-events: none; }
   .paper-handle { cursor: ew-resize; }
   .handle-dot { fill: #fff; stroke: var(--paper-select); stroke-width: 1.6; }
   .paper-handle:focus { outline: none; }
@@ -98,6 +83,7 @@
 
 }
 
+@keyframes paper-breathe { 50% { opacity: .65; } }
 @keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 
 @media (prefers-reduced-motion: reduce) {

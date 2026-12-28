@@ -1,7 +1,7 @@
 /** 課題の入力（下書き）とサーバーへ送る形の行き来。画面に出さない値が、保存し直しても消えないこと */
 import { describe, expect, it } from 'vitest';
 import {
-  changeMethodFrom, draftFrom, draftFromSheet, emptyDraft, isUntouched, mismatchesOf, nextPoints, partsOf, problemOf, toAssignmentInput, typedContent, type AssignmentDraft, type QuestionRow,
+  changeMethodFrom, draftFrom, draftFromSheet, emptyDraft, fillFromSheet, mismatchesOf, openFor, nextPoints, partsOf, problemOf, sectionOf, toAssignmentInput, typedContent, type AssignmentDraft, type QuestionRow,
 } from '../src/lib/assignmentDraft';
 import type { Assignment, AssignmentInput } from '../src/types/contract';
 
@@ -103,9 +103,16 @@ describe('課題の下書き', () => {
     expect(of(FULL)).toEqual(['問題', '模範解答', '採点基準']);
   });
 
+  it('指摘の一覧に、自動で付いた「正答」は出さない。自分で打った項目と区分は出す', () => {
+    const at = (q: Q) => sectionOf(saved(q).questions[0], { item_id: '1-1', section_id: null });
+    expect(at(question('1', { method: '加点', items: [{ id: '1-1', label: '正答', points: 10, section_id: null }] }))).toBe('');
+    expect(at(question('1', { method: '加点', items: [{ id: '1-1', label: '時制', points: 10, section_id: null }] }))).toBe('時制');
+    expect(at(question('1', { method: '加点', sections: SECTIONS, items: [{ id: '1-1', label: '時制', points: 6, section_id: 's2' }] }))).toBe('和訳');
+  });
+
   it('点が合わない知らせでは、「一致」を「○×」と書く', () => {
     const q = question('1', { method: '一致', items: [{ id: '1-1', label: '記号', points: 3, section_id: null }] });
-    expect(mismatchesOf(draftFrom(saved(q)).questions[0])).toEqual(['○×の項目の合計（3点）と設問の配点（10点）が合いません']);
+    expect(mismatchesOf(draftFrom(saved(q)).questions[0])).toEqual(['項目の合計が3点（配点10点）']);
   });
 });
 
@@ -116,10 +123,29 @@ describe('答案の用紙から読んだ下書き', () => {
     expect([d.course, d.round]).toEqual(['英語基礎演習② 不定詞～関係詞', '2']);
     expect(d.questions.map((q) => [q.id, q.max, q.method])).toEqual([['1-(1)', '3', '一致'], ['4-問1', '12', '減点'], ['5', '', '減点']]);
   });
-  it('書き始めた下書きは、まっさらとみなさない', () => {
-    expect(isUntouched(emptyDraft())).toBe(true);
-    expect(isUntouched({ ...emptyDraft(), course: 'あ' })).toBe(false);
-    expect(isUntouched(draftFromSheet(sheet))).toBe(false);
+  const brief = (d: AssignmentDraft) => [d.course, d.round, ...d.questions.map((q) => `${q.id}/${q.max}/${q.method}`)];
+  it('何も書いていなければ、全部を埋める。埋めた後は、別の用紙でも変えない', () => {
+    expect(openFor(emptyDraft())).toEqual({ course: true, round: true, questions: true });
+    const d = fillFromSheet(emptyDraft(), sheet);
+    expect(brief(d)).toEqual(brief(draftFromSheet(sheet)));
+    expect(openFor(d)).toEqual({ course: false, round: false, questions: false });
+    expect(brief(fillFromSheet(d, { title: '別（第9回）', questions: [{ id: '9', points: 9 }] }))).toEqual(brief(d));
+  });
+  it('待つ間に打った講座名と回は残し、設問は埋める', () => {
+    const d = fillFromSheet({ ...emptyDraft(), course: '打った名前', round: '1', roundSet: true }, sheet);
+    expect(brief(d)).toEqual(['打った名前', '1', '1-(1)/3/一致', '4-問1/12/減点', '5//減点']);
+  });
+  it('待つ間に打った1問目の配点は残し、行も入れ替えない（打っている欄が消えないように）', () => {
+    const typed = edit(emptyDraft(), () => ({ max: '7' }));
+    const d = fillFromSheet(typed, sheet);
+    expect(d.questions.map((q) => q.max)).toEqual(['7', '12', '']);
+    expect(d.questions[0].key).toBe(typed.questions[0].key);
+  });
+  it('番号や設問の数を決めていたら、設問には触れない', () => {
+    const named = edit(emptyDraft(), () => ({ id: '3', typed: true }));
+    expect(fillFromSheet(named, sheet).questions).toEqual(named.questions);
+    const two = { ...emptyDraft(), questions: [...emptyDraft().questions, ...emptyDraft().questions] };
+    expect(fillFromSheet(two, sheet).questions).toEqual(two.questions);
   });
 });
 

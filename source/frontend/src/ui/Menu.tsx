@@ -13,7 +13,7 @@ export interface MenuItem {
 }
 
 export interface MenuProps {
-  /** 開くのに押した物。この右端にそろえて、すぐ下（入らなければ上）に出す */
+  /** 開くのに押した物。この右端（listbox は左端）にそろえて、すぐ下（入らなければ上）に出す */
   anchor: HTMLElement;
   items: readonly (MenuItem | 'line')[];
   onClose: () => void;
@@ -38,7 +38,7 @@ export function Menu({ anchor, items, onClose, label, id, role = 'menu' }: MenuP
     const m = box.current!;
     const r = anchor.getBoundingClientRect();
     const below = r.bottom + 4;
-    m.style.left = `${Math.max(8, Math.min(window.innerWidth - m.offsetWidth - 8, r.right - m.offsetWidth))}px`;
+    m.style.left = `${Math.max(8, Math.min(window.innerWidth - m.offsetWidth - 8, role === 'listbox' ? r.left : r.right - m.offsetWidth))}px`;
     m.style.top = `${Math.max(8, below + m.offsetHeight > window.innerHeight - 8 ? r.top - m.offsetHeight - 4 : below)}px`;
   });
 

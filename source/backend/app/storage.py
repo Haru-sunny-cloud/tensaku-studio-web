@@ -20,11 +20,11 @@ from pydantic import ValidationError
 
 from . import StudioError
 from .models import (
-    Answer, AnswerKeyPdf, Assignment, AssignmentInput, AssignmentPatch, Box, ExportRecord, Field, OverallComment, Project, ProjectCreate,
+    Answer, AnswerKeyPdf, Assignment, AssignmentInput, AssignmentPatch, Box, ExportRecord, Field, Issue, OverallComment, Project, ProjectCreate,
     ProjectSummary, Question, QuestionComment, RubricItem, Section, SheetTemplate, Student, TemplateCreate,
     TemplateField, TemplateUpdate,
 )
-from .scoring import refit_issues
+from .scoring import refit_issues, settled_questions
 from .settings import DATA_DIR, PDF_LOCK, atomic_write, private_dir
 
 HISTORY_LIMIT = 50
@@ -75,8 +75,107 @@ def legacy_course(course: str) -> str:
     return re.sub(r"[^\w]|_", "", course)[:20] or "講座"
 
 
+GONE = "/"       # 消した設問・項目の番号の後ろに付ける印。番号に「/」は使えないので、新しい番号とぶつからない
+
+
+def _new_names(old: list, new: list) -> dict[str, str]:
+    """保存してある番号 → 新しい番号（設問か項目）。`was` がなければ、同じ番号の物とみなす。消した物は、後ろに `GONE` が付く。"""
+    ids = {x.id for x in old}
+    names = {x.was: x.id for x in new if x.was in ids}
+    if len(names) != sum(x.was in ids for x in new):
+        raise StudioError("VALIDATION_ERROR", "同じ設問か項目が2つあります。", "画面を読み込み直してください。")
+    names |= {x.id: x.id for x in new if x.was not in ids and x.id in ids and x.id not in names}
+    return {i: names.get(i, i + GONE) for i in ids}
+
+
+def renames(old: Assignment, data: AssignmentInput) -> tuple[dict[str, str], dict[str, str]]:
+    """（設問, 項目）の、保存してある番号 → 新しい番号。"""
+    questions = _new_names(old.questions, data.questions)
+    after = {q.id: q for q in data.questions}
+    items: dict[str, str] = {}
+    for q in old.questions:
+        now_ = after.get(questions[q.id])
+        items |= _new_names(q.items, now_.items if now_ else [])
+    return questions, items
+
+
+def _renamed_assignment(old: Assignment, questions: dict[str, str], items: dict[str, str]) -> Assignment:
+    out = old.model_copy(deep=True)
+    for q in out.questions:
+        q.id = questions[q.id]
+        for i in q.items:
+            i.id = items[i.id]
+    for s in out.field_section_defaults:
+        s.question_id = questions.get(s.question_id, s.question_id)
+    return out
+
+
+def _rename_in_answer(answer: Answer, old: Assignment, new: Assignment, questions: dict[str, str], items: dict[str, str]) -> None:
+    """答案に付けた物を、設問と項目の新しい番号へ移す。`old` は番号を変える前の課題。"""
+    title = {q.id: q.title for q in old.questions}
+    fresh = {q.id: q.title for q in new.questions}
+    name = lambda i: questions.get(i, i)
+    for issue in answer.issues:
+        before = issue.question_id
+        issue.question_id, issue.item_id = name(before), items.get(issue.item_id, issue.item_id)
+        if issue.extra_id and issue.extra_id.startswith(f"{before}-"):
+            issue.extra_id = issue.question_id + issue.extra_id[len(before):]
+    if "番号" in answer.legacy:      # 追加の減点の、次の番号（`<設問>-追`）
+        answer.legacy["番号"] = {f"{name(k.rpartition('-')[0])}-{k.rpartition('-')[2]}": n for k, n in answer.legacy["番号"].items()}
+    for j in answer.judgements:
+        j.item_id = items.get(j.item_id, j.item_id)
+    for c in answer.comments:
+        before, c.question_id = c.question_id, name(c.question_id)
+        # 題を設問の名前のまま使っている時は、新しい名前に付いていく
+        if c.question_id != before and c.title in (title.get(before), before) and fresh.get(c.question_id, "").strip():
+            c.title = fresh[c.question_id]
+    for f in answer.fields:
+        f.question_id = name(f.question_id)
+    for n in answer.nudges:
+        if n.kind != "mark":
+            n.id = name(n.id)
+    answer.correct = [name(i) for i in answer.correct]
+
+
+def _in_use(old: Assignment, new: Assignment, answers: list[Answer]) -> StudioError | None:
+    """答案で使っている設問・項目・区分が、新しい課題になければ、どれに何が付いているかを言う。`old` と答案の番号は、もう新しい物。"""
+    after = {q.id: q for q in new.questions}
+
+    def refuse(what: str, found: list[tuple[str, Answer, int]], fix: str) -> StudioError:
+        counts: dict[str, int] = {}
+        for name, _, n in found:
+            counts[name] = counts.get(name, 0) + n
+        used = list({a.id: a for _, a, _ in found}.values())
+        attached = "・".join(name if name in ("枠", "○") else f"{name}{n}つ" for name, n in counts.items())
+        return StudioError("ITEM_IN_USE", f"{what}は消せません。{len(used)}件の答案で、{attached}が付いています。", fix,
+                           status=409, where={"answer_id": used[0].id})
+
+    for q in old.questions:
+        label, now_ = f"問{q.id.removesuffix(GONE)}", after.get(q.id)
+        items = {i.id for i in q.items}
+        if now_ is None:
+            found = [(name, a, n) for a in answers for name, n in (
+                ("指摘", sum(i.question_id == q.id for i in a.issues)), ("点", sum(j.item_id in items for j in a.judgements)),
+                ("枠", sum(f.question_id == q.id and not f.deleted for f in a.fields)),
+                ("○", int(q.id in a.correct)), ("短評", sum(c.question_id == q.id and bool(c.body.strip()) for c in a.comments))) if n]
+            if any(name in ("指摘", "点", "枠") for name, _, _ in found):
+                return refuse(label, found, "番号だけを変える時は、消さずに、その設問の番号の欄を打ち直してください。")
+            continue
+        kept, sections = {i.id for i in now_.items}, {s.id for s in now_.sections}
+        for i in q.items:
+            found = [(name, a, n) for a in answers for name, n in (
+                ("指摘", sum(x.item_id == i.id for x in a.issues)), ("点", sum(j.item_id == i.id for j in a.judgements))) if n]
+            if i.id not in kept and found:
+                return refuse(f"{label}の基準「{i.label}」", found, "その設問の指摘と点を先に消してください。")
+        for s in q.sections:
+            found = [("指摘", a, n) for a in answers if (n := sum(x.question_id == q.id and x.section_id == s.id for x in a.issues))]
+            if s.id not in sections and found:
+                return refuse(f"{label}の区分「{s.name}」", found, "その設問の指摘を先に消してください。")
+    return None
+
+
 def build_assignment(data: AssignmentInput, old: Assignment | None = None) -> Assignment:
-    """入力を課題にする。`old` があれば、変わらない所の控え（legacy）を引き継ぐ。"""
+    """入力を課題にする。`old` があれば、変わらない所の控え（legacy）を引き継ぐ。`old` の番号は、もう新しい物。"""
     seen: set[str] = set()
 
     def unique(value: str, what: str) -> str:
@@ -120,6 +219,25 @@ def build_assignment(data: AssignmentInput, old: Assignment | None = None) -> As
 def _question_input(q: Question) -> dict:
     """保存してある設問を、入力（`QuestionInput`）の形に戻す。"""
     return q.model_dump(exclude={"legacy": True, "sections": {"__all__": {"legacy"}}, "items": {"__all__": {"legacy"}}})
+
+
+def _settle(assignment: Assignment, answer: Answer, changed: set[str] = frozenset()) -> None:
+    """課題にない設問・項目・区分に付いた物を外す。`changed` は採点方式を変えた設問で、前の方式で付けた物も外す。"""
+    questions = {q.id: q for q in assignment.questions}
+    owner = {i.id: q for q in assignment.questions for i in q.items}
+
+    def fits(i: Issue) -> bool:
+        q = questions.get(i.question_id)
+        return q is not None and q.id not in changed and (not i.item_id or owner.get(i.item_id) is q) \
+            and (not i.section_id or any(s.id == i.section_id for s in q.sections))
+    answer.issues = [i for i in answer.issues if fits(i)]
+    answer.judgements = [j for j in answer.judgements if j.item_id in owner and owner[j.item_id].id not in changed]
+    answer.comments = default_comments(assignment, answer.comments)
+    answer.correct = [i for i in answer.correct if i in questions and questions[i].method == "減点"]
+    answer.nudges = [n for n in answer.nudges if n.kind == "mark" or n.id in questions]
+    for f in answer.fields:
+        if f.question_id not in questions:
+            f.question_id = None
 
 
 def default_comments(assignment: Assignment, existing: list[QuestionComment] = ()) -> list[QuestionComment]:
@@ -193,7 +311,7 @@ class Store:
     # ---- 置き場所
 
     def project_dir(self, project_id: str) -> Path:
-        return self.workspaces / _check_uuid(project_id, "案件")
+        return self.workspaces / _check_uuid(project_id, "講座")
 
     def _answer_path(self, project_id: str, folder: str, answer_id: str, suffix: str = "") -> Path:
         if not _ANSWER_ID.fullmatch(answer_id):
@@ -225,12 +343,16 @@ class Store:
         try:
             raw = (self.project_dir(project_id) / "project.json").read_bytes()
         except FileNotFoundError:
-            raise not_found("案件") from None
+            raise not_found("講座") from None
         try:
-            return Project.model_validate_json(raw)
+            project = Project.model_validate_json(raw)
         except ValidationError:
             # 検証の文には答案の中身が入るので、つなげて投げない
-            raise StudioError("PROJECT_BROKEN", "案件のファイルを読めません。", "バックアップから project.json を戻してください。", status=500) from None
+            raise StudioError("PROJECT_BROKEN", "講座のファイルを読めません。", "バックアップから project.json を戻してください。", status=500) from None
+        assignments = {a.id: a for a in project.assignments}
+        for answer in project.answers:
+            _fill_correct(assignments.get(answer.assignment_id), answer, answer)
+        return project
 
     def _write(self, project: Project) -> None:
         atomic_write(self.project_dir(project.id) / "project.json", project.model_dump_json(indent=1).encode())
@@ -259,7 +381,7 @@ class Store:
         with self.lock(project.id):
             folder = self.project_dir(project.id)
             if folder.exists():
-                raise StudioError("INTERNAL_ERROR", "同じ番号の案件があります。", "もう一度試してください。", status=500)
+                raise StudioError("INTERNAL_ERROR", "同じ番号の講座があります。", "もう一度試してください。", status=500)
             try:
                 for answer_id, (source, normalized) in pdfs.items():
                     atomic_write(self.source_pdf(project.id, answer_id), source)
@@ -283,7 +405,7 @@ class Store:
 
     def rename(self, project_id: str, expected_revision: int | None, name: str) -> Project:
         if not name.strip():
-            raise StudioError("VALIDATION_ERROR", "案件の名前が空です。", "名前を入れてください。")
+            raise StudioError("VALIDATION_ERROR", "講座の名前が空です。", "名前を入れてください。")
         return self.update_project(project_id, expected_revision, lambda p: setattr(p, "name", name.strip()))
 
     def set_completed(self, project_id: str, completed: bool) -> Project:
@@ -298,7 +420,7 @@ class Store:
         with self.lock(project_id):
             folder = self.project_dir(project_id)
             if not folder.exists():
-                raise not_found("案件")
+                raise not_found("講座")
             shutil.rmtree(folder)
 
     # ---- 課題
@@ -307,37 +429,56 @@ class Store:
         return self.update_project(project_id, expected_revision, lambda p: p.assignments.append(build_assignment(data)))
 
     def replace_assignment(self, project_id: str, expected_revision: int | None, assignment_id: str, data: AssignmentInput) -> Project:
+        past: list[tuple[Path, Answer]] = []
+
         def change(project: Project) -> None:
-            old = find_assignment(project, assignment_id)
+            saved = find_assignment(project, assignment_id)
+            questions, items = renames(saved, data)
+            old = _renamed_assignment(saved, questions, items)
             new = build_assignment(data, old)
             answers = [a for a in project.answers if a.assignment_id == assignment_id]
             method = {q.id: q.method for q in new.questions}
-            for a in answers:
-                graded = {i.question_id for i in a.issues} | {q.id for q in old.questions for i in q.items for j in a.judgements if j.item_id == i.id}
-                changed = next((q.id for q in old.questions if q.id in graded and method.get(q.id, q.method) != q.method), None)
-                if changed is not None:
-                    raise StudioError("ITEM_IN_USE", "採点を始めた設問の採点方式は変えられません。", "その設問の指摘と判定を先に消してください。",
-                                      status=409, where={"answer_id": a.id, "question_id": changed})
+            changed = {q.id for q in old.questions if method.get(q.id, q.method) != q.method}
+            if any(k != v and not v.endswith(GONE) for k, v in questions.items()):
+                for a in answers:
+                    _refuse_while_detecting(a)          # 探し終えた枠が、前の番号で入ってしまう
+
+            def follow(a: Answer) -> None:
+                _rename_in_answer(a, saved, new, questions, items)
                 refit_issues(old, new, a)
-            questions = {q.id for q in new.questions}
-            items = {i.id for q in new.questions for i in q.items}
-            owned = {(q.id, i.id) for q in new.questions for i in q.items}
-            sections = {(q.id, s.id) for q in new.questions for s in q.sections}
             for a in answers:
-                if any(i.question_id not in questions or (i.item_id and (i.question_id, i.item_id) not in owned)
-                       or (i.section_id and (i.question_id, i.section_id) not in sections) for i in a.issues) \
-                        or any(j.item_id not in items for j in a.judgements) \
-                        or any(f.question_id and f.question_id not in questions and not f.deleted for f in a.fields):
-                    raise StudioError("ITEM_IN_USE", "答案で使っている設問か項目は消せません。", "その答案の指摘・判定・枠を先に直してください。",
-                                      status=409, where={"answer_id": a.id})
+                follow(a)
+                graded = {i.question_id for i in a.issues} | {q.id for q in old.questions for i in q.items for j in a.judgements if j.item_id == i.id}
+                stuck = next((q.id for q in old.questions if q.id in graded and q.id in changed), None)
+                if stuck is not None:
+                    raise StudioError("ITEM_IN_USE", "採点を始めた設問の採点方式は変えられません。", "その設問の指摘と判定を先に消してください。",
+                                      status=409, where={"answer_id": a.id, "question_id": stuck})
+            refused = _in_use(old, new, answers)
+            if refused:
+                raise refused
             for a in answers:
-                a.comments = default_comments(new, a.comments)
+                _settle(new, a)
                 a.revision += 1
                 a.updated_at = now()
                 if a.status == "exported":
                     a.status = "editing"
-            project.assignments[project.assignments.index(old)] = new
-        return self.update_project(project_id, expected_revision, change)
+            project.assignments[project.assignments.index(saved)] = new
+            # 元に戻す控えも、同じ番号に直す。もうない設問・項目に付いていた物は、戻しても入れる所がないので外す
+            if changed or any(k != v for k, v in (questions | items).items()) or {(q.id, s.id) for q in old.questions for s in q.sections} \
+                    - {(q.id, s.id) for q in new.questions for s in q.sections}:
+                for a in answers:
+                    folder, stack = self._history(project_id, a.id)
+                    for path in (folder / f"{r}.json" for r in stack["undo"] + stack["redo"]):
+                        before = Answer.model_validate_json(path.read_bytes())
+                        _fill_correct(saved, before, a)
+                        follow(before)
+                        _settle(new, before, changed)
+                        past.append((path, before))
+        with self.lock(project_id):
+            project = self.update_project(project_id, expected_revision, change)
+            for path, before in past:
+                atomic_write(path, before.model_dump_json().encode())
+            return project
 
     def patch_assignment(self, project_id: str, expected_revision: int | None, assignment_id: str, patch: AssignmentPatch) -> Project:
         """送られた項目だけを変える。"""
@@ -474,6 +615,26 @@ class Store:
             project.updated_at = now()
             self._write(project)
 
+    def carry_correct(self, project_id: str, answer_id: str, question_ids: list[str]) -> Answer:
+        """前の版がブラウザに覚えていた ○ を入れる。版も書き出しの印も変えない。元に戻しても消えないように、控えにも入れる。"""
+        with self.lock(project_id):
+            project, answer = self.get_answer(project_id, answer_id)
+            assignment = find_assignment(project, answer.assignment_id)
+            order = [q.id for q in assignment.questions if q.method == "減点"]
+
+            def carry(to: Answer) -> None:
+                to.correct = [i for i in order if i in {*to.correct, *question_ids}]
+            carry(answer)
+            folder, stack = self._history(project_id, answer_id)
+            for revision in stack["undo"] + stack["redo"]:
+                path = folder / f"{revision}.json"
+                saved = Answer.model_validate_json(path.read_bytes())
+                _fill_correct(assignment, saved, answer)
+                carry(saved)
+                atomic_write(path, saved.model_dump_json().encode())
+            self._write(project)
+            return answer
+
     # ---- 元に戻す
 
     def _history(self, project_id: str, answer_id: str) -> tuple[Path, dict[str, list[int]]]:
@@ -500,8 +661,13 @@ class Store:
 
     def undo_state(self, project_id: str, answer_id: str) -> tuple[bool, bool]:
         """（元に戻せるか, やり直せるか）"""
+        undo, redo = self.next_steps(project_id, answer_id)
+        return undo is not None, redo is not None
+
+    def next_steps(self, project_id: str, answer_id: str) -> tuple[int | None, int | None]:
+        """（元に戻す変更の前の版, やり直す変更を戻した時の版）。なければ None"""
         _, stack = self._history(project_id, answer_id)
-        return bool(stack["undo"]), bool(stack["redo"])
+        return next(reversed(stack["undo"]), None), next(reversed(stack["redo"]), None)
 
     def undo(self, project_id: str, answer_id: str, expected_revision: int | None) -> Answer:
         return self._step(project_id, answer_id, expected_revision, "undo", "redo")
@@ -519,9 +685,10 @@ class Store:
                 raise StudioError("NOTHING_TO_UNDO", "戻せる変更がありません。" if take == "undo" else "やり直せる変更がありません。",
                                   status=409, where={"answer_id": answer_id})
             saved = Answer.model_validate_json((folder / f"{stack[take].pop()}.json").read_bytes())
+            _fill_correct(find_assignment(project, answer.assignment_id), saved, answer)
             atomic_write(folder / f"{answer.revision}.json", answer.model_dump_json().encode())
             stack[give].append(answer.revision)
-            for name in ("student", "student_message", "writing_style", "issues", "judgements", "comments", "overall", "nudges"):
+            for name in ("student", "student_message", "writing_style", "issues", "judgements", "comments", "overall", "nudges", "correct"):
                 setattr(answer, name, getattr(saved, name))
             answer.fields = _restore_fields(answer.fields, saved.fields)
             settle_layout_status(answer)
@@ -607,6 +774,12 @@ def find_answer(project: Project, answer_id: str) -> Answer:
         if a.id == answer_id:
             return a
     raise not_found("答案")
+
+
+def _fill_correct(assignment: Assignment | None, saved: Answer, now_: Answer) -> None:
+    """○ の欄がない前の版のデータ。書き出した答案は採点が済んでいるので、指摘のない減点の設問を ○ とする。"""
+    if assignment is not None and "correct" not in saved.model_fields_set and now_.exported is not None:
+        saved.correct = settled_questions(assignment, saved)
 
 
 def _refuse_while_detecting(answer: Answer) -> None:

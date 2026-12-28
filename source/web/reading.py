@@ -22,6 +22,7 @@ ROUNDS = 8
 results: OrderedDict[str, OcrResult] = OrderedDict()
 wanted: dict[str, np.ndarray] = {}      # 答えがないと先へ進めない行
 later: dict[str, tuple[np.ndarray, Future]] = {}        # 先に読んでおく行
+progress: list = []       # 読み取りの進みを見ている間だけ、1行読むたびに呼ぶ物が入る
 _ask = None
 _letters: list[str] = []
 
@@ -55,6 +56,8 @@ async def _read(images: dict[str, np.ndarray]) -> None:
         results[key] = _decode(list(out[0]), list(out[1]), share) if out else EMPTY
         while len(results) > RESULT_CACHE:
             results.popitem(last=False)
+        for tell in progress:
+            tell(key)
     await asyncio.gather(*(one(k, i) for k, i in images.items()))
 
 
@@ -74,6 +77,20 @@ async def settle(work):
     if error is not None:
         raise error
     return done
+
+
+async def ahead(work) -> int:
+    """`work` に要る行を、手の空いている時に1行ずつ読んでおく。読んだ数を返す。"""
+    kept = dict(wanted)
+    wanted.clear()
+    work()
+    lines = dict(wanted)
+    wanted.clear()
+    wanted.update(kept)
+    for key, image in lines.items():
+        if key not in results:
+            await _read({key: image})
+    return len(lines)
 
 
 async def _read_later() -> None:

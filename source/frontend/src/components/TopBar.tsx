@@ -1,11 +1,13 @@
 /** 上の帯（52px）。左＝いま開いている答案、右＝一覧・解答解説・書き出し。画面の切り替えはない（赤入れも講評も、答案の紙に出る） */
 import { useState } from 'react';
-import { ChevronLeft, ChevronRight, Download, Ellipsis, Loader2, PanelBottom, PanelLeft, PanelRight } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Ellipsis, Loader2, PanelBottom, PanelLeft, PanelRight, Plus } from 'lucide-react';
 import { urls } from '../api/client';
 import { isReferenceOpen, useCurrent, useStudio } from '../store/studioStore';
-import { answerLabel } from '../lib/labels';
-import { groupChecks } from '../lib/groupChecks';
+import { answerLabel, screenLabel } from '../lib/labels';
+import { useLate } from '../lib/late';
+import { usePaperOld } from '../lib/liveBuild';
 import { Button, IconButton, Menu } from '../ui';
+import { useUnmarked } from '../lib/unmarked';
 import { useToFix } from './BottomPanel';
 
 const MAC = /Mac/.test(navigator.platform);
@@ -25,13 +27,15 @@ function SaveNotice() {
   const link = (text: string, onClick: () => void) =>
     <button type="button" className="cursor-pointer text-(--t3-warn) underline underline-offset-2" onClick={onClick}>{text}</button>;
   const running = build?.current?.status === 'queued' || build?.current?.status === 'running';
+  const old = usePaperOld();
+  const reflecting = useLate(running || old || state === 'saving');
   const failed = !!buildError || (build?.current?.status === 'failed' && !running);
   return (
     <span role="status" className="min-w-0 shrink truncate pl-1 text-[12px] text-(--t3-muted)">
       {offline ? (waiting || state === 'error' ? '未保存' : '')
         : state === 'error' ? link('保存できていません（もう一度）', () => void flush())
         : failed && answer ? link('紙に反映できません', () => (count ? toggleBottom(true, 'stops') : void requestBuild()))
-        : running || state === 'saving' ? '反映中…' : ''}
+        : reflecting ? '反映中…' : ''}
     </span>
   );
 }
@@ -87,7 +91,10 @@ function ExportTools() {
   const hidden = useStudio((s) => s.inkHidden);
   const toggleInk = useStudio((s) => s.toggleInk);
   const [at, setAt] = useState<HTMLElement | null>(null);
-  const stops = groupChecks(env?.checks.filter((c) => c.severity === 'stop') ?? []).length;
+  const { count: stops } = useToFix();
+  const unmarked = useUnmarked().size;
+  /** 直す所も、まだの設問もない。次にすることは書き出しだけ */
+  const ready = !!env && !stops && !unmarked && answer?.status !== 'exported';
 
   const savePdf = () => {
     if (!project || !answer || !built) return;
@@ -101,20 +108,20 @@ function ExportTools() {
 
   return (
     <>
-      <Button size="small" disabled={!answer} aria-label="返却PDFを書き出す" className="px-2.5! text-[12px]! [&>svg]:size-3.5! [&>svg]:stroke-2!"
-        title={stops ? `書き出す前に、直す所が${stops}件あります` : 'この答案の返却PDFを作ります'} onClick={() => setModal('export-pdf')}>
-        <Download aria-hidden />書き出す
+      <Button size="small" variant={ready ? 'primary' : 'default'} disabled={!answer} aria-label="返却PDFを書き出す…" className="px-2.5! text-[12px]! [&>svg]:size-3.5! [&>svg]:stroke-2!"
+        title={stops ? `書き出す前に、直す所が${stops}件あります` : '確かめる画面が開きます'} onClick={() => setModal('export-pdf')}>
+        <Download aria-hidden />書き出す…
       </Button>
       <IconButton label="ほかの操作" disabled={!answer} aria-haspopup="menu" aria-expanded={!!at} on={!!at}
         onClick={(e) => setAt(at ? null : e.currentTarget)}><Ellipsis aria-hidden /></IconButton>
       {at && (
         <Menu anchor={at} label="返却PDFの操作" onClose={() => setAt(null)} items={[
-          { label: 'まとめて提出ZIPにする', onSelect: () => setModal('export-zip') },
+          { label: 'まとめて提出ZIPにする…', onSelect: () => setModal('export-zip') },
           'line',
           { label: '確認用のPDFを保存する', disabled: !built, onSelect: savePdf },
           { label: '赤入れを組み直す', onSelect: () => void requestBuild() },
           'line',
-          { label: '赤入れを隠す', hint: 'P', checked: hidden, onSelect: () => toggleInk() },
+          { label: hidden ? '赤入れを出す' : '赤入れを隠す', hint: 'P', onSelect: () => toggleInk() },
         ]} />
       )}
     </>
@@ -129,7 +136,8 @@ export function TopBar() {
   const sidebarOpen = useStudio((s) => s.sidebarOpen);
   const toggleSidebar = useStudio((s) => s.toggleSidebar);
   const stepAnswer = useStudio((s) => s.stepAnswer);
-  const label = answers && at >= 0 ? answerLabel(answers[at], answers) : '';
+  const setModal = useStudio((s) => s.setModal);
+  const label = answers && at >= 0 ? screenLabel(answers[at], answers) : '';
   const course = assignment ? `${assignment.course} 第${assignment.round}回` : projectName;
 
   return (
@@ -151,6 +159,11 @@ export function TopBar() {
           </nav>
           <IconButton label="前の答案" shortcut={MAC ? '⌥↑' : 'Alt ↑'} className="ml-1" disabled={at <= 0} onClick={() => stepAnswer(-1)}><ChevronLeft aria-hidden /></IconButton>
           <IconButton label="次の答案" shortcut={MAC ? '⌥↓' : 'Alt ↓'} disabled={!answers || at < 0 || at >= answers.length - 1} onClick={() => stepAnswer(1)}><ChevronRight aria-hidden /></IconButton>
+          {answer && (
+            <Button size="small" variant="ghost" title="同じ講座の、次の人の答案を入れます" aria-label="答案を足す" className={`${toggleClass(false)} shrink-0`} onClick={() => setModal('upload')}>
+              <Plus aria-hidden /><span className="@max-[60rem]:hidden">答案を足す</span>
+            </Button>
+          )}
           {!answer && <Loader2 size={16} aria-label="読み込み中" className="ml-1 shrink-0 animate-spin text-(--t3-muted)" />}
           <SaveNotice />
         </div>

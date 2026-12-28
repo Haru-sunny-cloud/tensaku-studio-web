@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,10 +20,12 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 
+from ..overhang import row_extents
 from .ocr_engine import (
     CANDIDATE_SCORE,
     PRIORITY_DRAG,
     PRIORITY_VISIBLE,
+    OcrChar,
     OcrEngine,
     OcrResult,
 )
@@ -38,10 +41,12 @@ ROW_COVER = 0.15
 ROW_REACH = 0.2  # ドラッグの上端・下端が行の中心にここまで近ければ、届いたとみなす（隣の行との間隔の割合・約 6〜9pt）
 WORD_COVER = 0.5
 ASSIGN_COST = 0.4
+SAME_END = 1.0  # 打った文から求めた下線の端が、いまの端とこれより近ければ同じとみる（行の高さの倍数）
+UNDERLINED_COST, EDGE_NEAR = 3.0, 0.2  # 引いてある下線の語を決める時だけ許す費用と、端のずれ（行の高さの倍数）
 READABLE = 0.8  # 読み取りの確かさがこれ以上の英文だけ、答案の文の下書きに使う
 NO_INK_OFFSET = -0.004
 JOINED = 1.15  # 日本語の塊がこれより長ければ（行の高さの倍数）、2字以上の続け字とみなす
-FIELD_COVER = 0.85  # これ以上囲んだら「欄全体」も候補に出す
+FIELD_COVER = 0.85  # これ以上囲んだら「答案全体」も候補に出す
 NEAR_FIELD = 0.02  # 欄の外をクリックしても、この近さなら当たりとする（ページ割合）
 SIDE = 0.01  # 欄の左右の外へ見る幅（ページ割合）
 OVERRUN = 0.05  # 行末が欄の右へはみ出した字を見る幅
@@ -55,6 +60,7 @@ Px = tuple[int, int]  # 行の帯の中の列。両端を含む
 _JA = re.compile(r"[ぁ-んァ-ヶ一-龥々]")
 _EN = re.compile(r"[A-Za-z]")
 _ILLEGIBLE = "〓"
+_PLAIN = str.maketrans("ıøØłŁđĐ", "ioOlLdD")  # 分けても普通の字にならない物
 _CHAR_WIDTH = {
     **{c: 0.55 for c in "iljtf!|1"},
     **{c: 1.5 for c in "mwMW"},
@@ -267,6 +273,31 @@ def split_blob(row: RowInk, atom: Px) -> list[Px]:
         out.append((a + start, a + cut - 1))
         start = cut
     out.append((a + start, b))
+    return out
+
+
+def split_note(row: RowInk, atoms: Sequence[Px]) -> list[Px]:
+    """行の上に書き足した字が、下の字どうしをつないだ塊を、下の字だけの切れ目で分ける。
+
+    字の高さは行ごとに、塊の上端の中央値で決める。ほぼ1字分は上まで墨があり、2字ほどの幅がある塊だけを見る
+    （濁点や背の高い字は分けない）。書き足しだけの列は、どの字にも入れない。
+    """
+    if len(atoms) < 4:
+        return list(atoms)
+    mask = row.mask
+    first = mask.argmax(0)
+    has = mask.any(0)
+    tops = [int(first[a:b + 1][has[a:b + 1]].min()) for a, b in atoms]
+    line = int(np.median(tops))
+    tall = row.core[1] - line       # 字の高さ
+    out: list[Px] = []
+    for (a, b), top in zip(atoms, tops):
+        body = line + tall // 3       # 書き足しの印の先が、字の頭の間まで入ることがある
+        parts = [(a, b)]
+        if top < line - 0.8 * tall and b + 1 - a > 1.8 * tall:
+            under = mask[body:, a:b + 1]
+            parts = [(a + p, a + q) for p, q in _runs(under.any(0), JOIN) if under[:, p:q + 1].sum() >= MIN_INK]
+        out += parts if len(parts) > 1 else [(a, b)]
     return out
 
 
@@ -499,6 +530,17 @@ def ocr_strip(gray: np.ndarray, row: RowInk) -> np.ndarray | None:
     return cv2.GaussianBlur(band, (5, 5), 0)
 
 
+def plain_letters(ocr: OcrResult) -> OcrResult:
+    """英文と読めた行の、アクセント付きの字を普通の字にする（píano → piano）。手書きの点や汚れを、印と読み違えた物。字の数は変えない。"""
+    if text_script(ocr.text) != "en":
+        return ocr
+
+    def plain(c: str) -> str:
+        base = unicodedata.normalize("NFD", c)[0]
+        return base if base.isascii() and base.isalpha() else c.translate(_PLAIN)
+    return OcrResult("".join(map(plain, ocr.text)), ocr.score, tuple(OcrChar(plain(c.char), c.x, c.score) for c in ocr.chars))
+
+
 def text_script(text: str) -> Script | None:
     if _JA.search(text):
         return "ja"
@@ -540,6 +582,9 @@ class SnapEngine:
             "page": page,
             "ocr_pending": any(line.ocr_pending for line in lines),
             "lines": [line.as_units() for line in lines],
+            "extents": [{"field_id": f["id"], "line": i, "x": x} for f in ctx.answers for i, x in enumerate(row_extents(
+                ctx.gray, f["box"], [(r["top"], r["bottom"]) for r in f["rows"]],
+                [o["box"] for o in fields if o["page"] == page and not o.get("deleted") and o["id"] != f["id"]]))],
         }
 
     def read_field(self, pdf: str | Path, field: dict, fields: Sequence[dict], *, wait: float = 8.0,
@@ -553,12 +598,35 @@ class SnapEngine:
     def chars_of(self, pdf: str | Path, field: dict, spans: Sequence[dict], fields: Sequence[dict], *,
                  doc_key: str | None = None) -> list[list[int] | None]:
         """答案の文を打った後に、もう引いてある下線が何字目から何字目までかを求める。文のない行は None。"""
-        ctx = _Context(self, pdf, field["page"], [field, *(f for f in fields if f["id"] != field["id"])], False, 0.0, doc_key, PRIORITY_DRAG)
+        ctx = _Context(self, pdf, field["page"], [field, *(f for f in fields if f["id"] != field["id"])], True, 5.0, doc_key, PRIORITY_DRAG)
         out: list[list[int] | None] = []
         for s in spans:
             raw = field["rows"][s["line"]].get("text") or ""
             line = ctx.line(field, s["line"]) if raw.strip() else None
             out.append(list(_chars_under(line, raw, s["x0"], s["x1"])) if line is not None and line.row.atoms else None)
+        return out
+
+    def under_letters(self, pdf: str | Path, field: dict, spans: Sequence[dict], old: Sequence[dict], fields: Sequence[dict], *,
+                      doc_key: str | None = None) -> list[dict]:
+        """打った文の字の番号（line・chars）を、紙の下線にする。いまの下線（old）の端がもう合っていれば、その端は動かさない。"""
+        ctx = _Context(self, pdf, field["page"], [field, *(f for f in fields if f["id"] != field["id"])], True, 5.0, doc_key, PRIORITY_DRAG)
+        out = []
+        for s in sorted(spans, key=lambda s: s["line"]):
+            line, row = ctx.line(field, s["line"]), ctx.row(field, s["line"])
+            before = next((o for o in old if o["line"] == s["line"]), None)
+            if not row.atoms:
+                out.append(before or _raw_span(s["line"], field["box"][0], field["box"][2]))
+                continue
+            places = _all_places(line, field["rows"][s["line"]]["text"])[s["chars"][0]:s["chars"][1]]
+            x0, x1 = row.span(min(p for p, _ in places), max(q for _, q in places))
+            if before:      # 場所の見積もりは1字ほどずれることがある。人が紙に引いた端を、それだけで動かさない
+                near = SAME_END * row.height / row.page_w
+                x0 = before["x0"] if abs(before["x0"] - x0) <= near else x0
+                x1 = before["x1"] if abs(before["x1"] - x1) <= near else x1
+            if before and (x0, x1) == (before["x0"], before["x1"]) or x1 <= x0:
+                out.append({**(before or _raw_span(s["line"], field["box"][0], field["box"][2])), "chars": s["chars"]})
+            else:
+                out.append(_span(s["line"], x0, x1, underline_offset(row, row.col(x0), row.col(x1) - 1), True, s["chars"]))
         return out
 
     def ink_clusters(self, pdf: str | Path, field: dict, fields: Sequence[dict] = (), *,
@@ -611,7 +679,7 @@ class SnapEngine:
         if all(c is None for c in chosen):
             spans = [_raw_span(line.index, *_clip(rect, field)) for line in lines]
             target = _target(field, "spans", spans)
-            more = [{"label": "欄全体", "target": _target(field, "field", [])}] if whole else []
+            more = [{"label": "答案全体", "target": _target(field, "field", [])}] if whole else []
             return _response(field, target, "low", reasons + ["no_ink"], alternatives=more, units=all_units)
 
         kept = [(line, c) for line, c in zip(lines, chosen) if c is not None]
@@ -642,7 +710,7 @@ class SnapEngine:
             line = ctx.line(field, s["line"])
             x0, x1 = min(s["x0"], s["x1"]), max(s["x0"], s["x1"])
             if snap_to_ink:
-                x0, x1 = _to_ink(line.row, x0, x1)
+                x0, x1 = _to_ink(line, x0, x1)
             a, b = line.row.col(x0), line.row.col(x1) - 1
             out.append(_span(line.index, x0, x1, underline_offset(line.row, round(a), round(b)), True))
             inside = [i for i, (p, q) in enumerate(line.units) if min(q, b) - max(p, a) >= 0.5 * (q - p)]
@@ -706,6 +774,7 @@ class _Context:
                 ocr = self.engine._ocr.recognize(strip, self.priority, self.wait)
             elif future.done() and not future.cancelled():
                 ocr = future.result()
+            ocr = ocr and plain_letters(ocr)
             pending = ocr is None and self.engine._ocr.status in ("ready", "loading") and not future.done()
 
         stated = field.get("script")
@@ -722,7 +791,7 @@ class _Context:
         if row.is_grid:
             units = atoms
         elif script == "ja":        # 続け字で数文字が1塊になった所は、字の谷で分ける。まとめたままだと、隣の指摘と下線が重なる
-            units = [u for a in atoms for u in (split_blob(row, a) if a[1] - a[0] > JOINED * row.height else [a])]
+            units = [u for a in split_note(row, atoms) for u in (split_blob(row, a) if a[1] - a[0] > JOINED * row.height else [a])]
             source = "ink"
         elif not single and row.atoms and "bracket" in ((field.get("auto") or {}).get("reasons") or []):
             units = bracket_words(row)
@@ -854,13 +923,18 @@ def _end_unit(units: Sequence[Px], x: float, by_char: bool) -> int:
                  if (min(units[i][1] + 1, x) - units[i][0]) / (units[i][1] + 1 - units[i][0]) >= WORD_COVER), 0)
 
 
-def _to_ink(row: RowInk, x0: float, x1: float) -> tuple[float, float]:
-    """両端を、0.5h 以内のいちばん近い塊の端へ寄せる。近くになければ動かさない。"""
-    if not row.atoms:
+def _to_ink(line: Line, x0: float, x1: float) -> tuple[float, float]:
+    """両端を、字の半分以内のいちばん近い字の端へ寄せる。近くになければ動かさない。
+
+    行の高さで決めると、行に比べて字が小さい時に、狙った字を越えて隣の字まで動いてしまう。
+    """
+    row = line.row
+    inks = line.units if line.script == "ja" else row.atoms
+    if not inks:
         return x0, x1
-    reach = 0.5 * row.height / row.page_w
-    left = min((row.x(a) for a, _ in row.atoms), key=lambda v: abs(v - x0))
-    right = min((row.x(b + 1) for _, b in row.atoms), key=lambda v: abs(v - x1))
+    reach = 0.5 * min(row.height, max(row.core[1] - row.core[0], 0.2 * row.height)) / row.page_w
+    left = min((row.x(a) for a, _ in inks), key=lambda v: abs(v - x0))
+    right = min((row.x(b + 1) for _, b in inks), key=lambda v: abs(v - x1))
     new0 = left if abs(left - x0) <= reach else x0
     new1 = right if abs(right - x1) <= reach else x1
     return (new0, new1) if new0 < new1 else (x0, x1)
@@ -928,48 +1002,166 @@ def _transcript_chars(line: Line, choice: _Choice) -> tuple[int, int] | None:
         offsets = _word_offsets(raw)
         return offsets[choice.first][0], offsets[choice.last][1]
     if line.script == "ja" and line.ocr is not None:
-        return _align(raw, line, choice)
+        a, b = choice.cols
+        return _chars_under(line, raw, line.row.x(a), line.row.x(b + 1))
     return None
 
 
 def _chars_under(line: Line, raw: str, x0: float, x1: float) -> tuple[int, int]:
-    """下線の下にある字の番号。語に割り当てられた行は語の単位、ほかは墨の幅に字を並べて見積もる。"""
+    """下線の下にある字の番号。語に割り当てられた行は語の単位、ほかは字ごとの場所を求めて、半分以上かかる字。"""
     a, b = line.row.col(x0), line.row.col(x1)
     offsets = _word_offsets(raw)
+    if text_script(raw) == "ja" or not offsets:
+        places = _letter_places(line, raw)
+        share = [(min(q + 1, b) - max(p, a)) / (q + 1 - p) for p, q in places]
+        inside = [i for i, v in enumerate(share) if v >= 0.5] or [int(np.argmax(share))]
+        return inside[0], inside[-1] + 1
+    # 英文は語の途中で切らない。まず、読み取った字の場所で決める
+    centers = _read_centers(line, raw, 0.75)
+    if centers is not None:
+        hit = [o for o in offsets if np.mean([a <= centers[i] <= b for i in range(*o)]) >= 0.5]
+        if hit:
+            return hit[0][0], hit[-1][1]
     if line.source == "transcript" and len(line.units) == len(offsets):
         share = [(min(q, b) - max(p, a)) / max(1, q - p) for p, q in line.units]
         inside = [i for i, v in enumerate(share) if v >= 0.5] or [int(np.argmax(share))]
         return offsets[inside[0]][0], offsets[inside[-1]][1]
+    # 語の割り当てが少し怪しい行でも、下線の両端が割り当てた語の端に合うなら、その語とみてよい
+    got = assign_words(line.row.atoms, raw.split())
+    if got is not None and got[1] <= UNDERLINED_COST:
+        words, near = got[0], EDGE_NEAR * line.row.height
+        i = min(range(len(words)), key=lambda n: abs(words[n][0] - a))
+        j = min(range(len(words)), key=lambda n: abs(words[n][1] - b))
+        if i <= j and abs(words[i][0] - a) <= near and abs(words[j][1] - b) <= near:
+            return offsets[i][0], offsets[j][1]
     # 字の幅の合計を、墨のある幅にならす
-    width = np.array([0.5 if c.isspace() else _CHAR_WIDTH.get(c, 1.0) if text_script(raw) != "ja" else 0.6 if c in "、。，．" else 1.0 for c in raw])
-    edges = np.concatenate([[0.0], np.cumsum(width)]) / width.sum()
-    ink = [(p, q) for p, q in line.row.atoms]
-    left, right = ink[0][0], ink[-1][1]
-    centers = left + (edges[:-1] + edges[1:]) / 2 * (right - left)
-    inside = np.flatnonzero((centers >= a) & (centers <= b))
-    first, last = (int(inside[0]), int(inside[-1]) + 1) if len(inside) else (int(np.argmin(abs(centers - (a + b) / 2))),) * 2
+    edges = _even_edges(line.row, [0.5 if c.isspace() else _CHAR_WIDTH.get(c, 1.0) for c in raw])
+    middle = (edges[:-1] + edges[1:]) / 2
+    inside = np.flatnonzero((middle >= a) & (middle <= b))
+    first, last = (int(inside[0]), int(inside[-1]) + 1) if len(inside) else (int(np.argmin(abs(middle - (a + b) / 2))),) * 2
     last = max(last, first + 1)
-    if text_script(raw) == "en" and offsets:       # 英文は語の途中で切らない
-        hit = [o for o in offsets if min(o[1], last) - max(o[0], first) >= 0.5 * (o[1] - o[0])]
-        hit = hit or [max(offsets, key=lambda o: min(o[1], last) - max(o[0], first))]
-        first, last = hit[0][0], hit[-1][1]
-    return first, last
+    hit = [o for o in offsets if min(o[1], last) - max(o[0], first) >= 0.5 * (o[1] - o[0])]
+    hit = hit or [max(offsets, key=lambda o: min(o[1], last) - max(o[0], first))]
+    return hit[0][0], hit[-1][1]
 
 
-def _align(raw: str, line: Line, choice: _Choice) -> tuple[int, int] | None:
-    """日本語: OCR の字の位置を仲立ちに、確定文の字の位置を求める。よく合う行だけ。"""
-    ocr = line.ocr
-    assert ocr is not None
-    read = "".join(c.char for c in ocr.chars)
-    blocks = [m for m in difflib.SequenceMatcher(None, raw, read, autojunk=False).get_matching_blocks() if m.size]
-    if not raw or sum(m.size for m in blocks) < 0.6 * len(raw):
+def _all_places(line: Line, raw: str) -> list[Px]:
+    """字ごとの左右（帯の列）。英文は、字の属する語の左右。"""
+    offsets = _word_offsets(raw)
+    if text_script(raw) == "ja" or not offsets:
+        return _letter_places(line, raw)
+    centers = _read_centers(line, raw, 0.75)
+    if centers is not None:
+        words = _read_words(line.row, offsets, centers)
+    elif line.source == "transcript" and len(line.units) == len(offsets):
+        words = line.units
+    elif got := assign_words(line.row.atoms, raw.split()):
+        words = got[0]
+    else:
+        edges = _even_edges(line.row, [0.5 if c.isspace() else _CHAR_WIDTH.get(c, 1.0) for c in raw])
+        words = [(int(edges[a]), int(edges[b])) for a, b in offsets]
+    return [words[min(sum(o[1] <= i for o in offsets), len(words) - 1)] for i in range(len(raw))]
+
+
+def _read_words(row: RowInk, offsets: Sequence[Px], centers: dict[int, float]) -> list[Px]:
+    """読み取った字の場所から求めた、語の左右。墨の塊が、となりの語とつながっていない側は、塊の端まで広げる。"""
+    out = []
+    for n, (i, j) in enumerate(offsets):
+        half = (centers[j - 1] - centers[i]) / max(1, j - 1 - i) / 2 or row.height / 5
+        left = (centers[offsets[n - 1][1] - 1] + centers[i]) / 2 if n else row.atoms[0][0]
+        right = (centers[j - 1] + centers[offsets[n + 1][0]]) / 2 if n + 1 < len(offsets) else row.atoms[-1][1]
+        parts = [(max(a, left), min(b, right)) for a, b in row.atoms if left <= (a + b) / 2 <= right or a < centers[j - 1] and b > centers[i]]
+        x0, x1 = min((p for p, _ in parts), default=centers[i] - half), max((q for _, q in parts), default=centers[j - 1] + half)
+        out.append((int(min(x0, centers[i])), int(max(x1, centers[j - 1]))))
+    return out
+
+
+def _even_edges(row: RowInk, width: Sequence[float]) -> np.ndarray:
+    """字の幅の割合のとおりに、行の墨の左端から右端までを分けた境目。"""
+    left, right = row.atoms[0][0], row.atoms[-1][1] + 1
+    total = np.concatenate([[0.0], np.cumsum(width)])
+    return left + total / total[-1] * (right - left)
+
+
+def _read_centers(line: Line, raw: str, least: float) -> dict[int, float] | None:
+    """読み取った字と、打った文の字を突き合わせた、字の番号 → 字の中心（帯の列）。間の字は前後からならす。
+
+    合う字が `least` の割合に届かない行は、当てにならないので None。0 なら、合った字だけを返す（ならさない）。
+    """
+    if line.ocr is None or not line.ocr.chars:
         return None
-    known_i = [m.a + k for m in blocks for k in range(m.size)]
-    known_x = [_char_col(line.row, ocr.chars[m.b + k].x) for m in blocks for k in range(m.size)]
-    xs = np.interp(np.arange(len(raw)), known_i, known_x)
-    a, b = choice.cols
-    inside = [i for i, x in enumerate(xs) if a <= x <= b]
-    return (inside[0], inside[-1] + 1) if inside else None
+    solid = [i for i, c in enumerate(raw) if not c.isspace()]
+    read = "".join(c.char for c in line.ocr.chars)
+    blocks = difflib.SequenceMatcher(None, "".join(raw[i] for i in solid).lower(), read.lower(), autojunk=False).get_matching_blocks()
+    known = {solid[m.a + k]: _char_col(line.row, line.ocr.chars[m.b + k].x) for m in blocks for k in range(m.size)}
+    if not least:
+        return known
+    if not known or len(known) < least * len(solid):
+        return None
+    return dict(enumerate(np.interp(np.arange(len(raw)), list(known), list(known.values()))))
+
+
+def _ja_width(c: str) -> float:
+    """手書きの字の幅の見当（漢字が 1）。"""
+    if c in "、。，．・":
+        return 0.25
+    if c.isspace():
+        return 0.4
+    if c.isascii() or c in "ぁぃぅぇぉっゃゅょァィゥェォッャュョ「」（）":
+        return 0.6
+    return 0.7 if "ぁ" <= c <= "ヿ" else 1.0
+
+
+def _letter_places(line: Line, raw: str) -> list[Px]:
+    """日本語の行の、字ごとの左右（帯の列）。左から順に、墨の切れ目へ字を割り当てる（動的計画法）。
+
+    切れ目は、塊の隙間（切りやすい）と、続け字の中（墨が濃いほど切りにくい）。字の幅の見当と、読み取れた字の場所に合わせる。
+    """
+    row, h = line.row, line.row.height
+    inside = np.zeros(row.width, bool)
+    for a, b in row.atoms:
+        inside[a:b + 1] = True
+    ink = row.mask.sum(0) * inside
+    thick = np.convolve(ink, np.ones(3) / 3, "same") / h
+    left, right = row.atoms[0][0], row.atoms[-1][1] + 1
+    cuts = {left: (0.0, 0.0), right: (0.0, 0.0)}      # 列 → (切る所の墨の濃さ, 隙間の広さ)
+    for a, b in row.atoms:
+        cuts |= {x: (float(thick[x]), 0.0) for x in range(a + 4, b - 3, 3)}
+    for (_, a), (b, _) in zip(row.atoms, row.atoms[1:]):
+        cuts[(a + 1 + b) // 2] = (0.0, (b - a) / h)
+    at = np.array(sorted(cuts))
+    dark, gap = np.array([cuts[x] for x in at]).T
+    n, cols = len(at), np.arange(row.width)
+    begin = np.minimum.accumulate(np.where(ink > 0, cols, row.width)[::-1])[::-1][np.minimum(at, row.width - 1)]    # 切れ目の右の、墨の始まり
+    end = np.maximum.accumulate(np.where(ink > 0, cols, -1))[at - 1]      # 切れ目の左の、墨の終わり
+    wide = end[None, :] + 1 - begin[:, None]        # [始めの切れ目, 終わりの切れ目] の間の墨の幅
+    hole = np.array([np.maximum.accumulate(np.concatenate([[0.0], np.where(np.arange(n) > j, gap, 0.0)[:-1]])) for j in range(n)])  # 1字の中に残る隙間
+    width = [_ja_width(c) for c in raw]
+    unit = 0.9 * (right - left) / sum(width)
+    fit = {w: np.where(wide > 0, ((wide - w * unit) / (0.45 * w * unit + 0.12 * unit)) ** 2 + 12 * np.maximum(0, hole - 0.12), np.inf)
+           for w in set(width)}
+    known = _read_centers(line, raw, 0) or {}
+    best, back = np.where(np.arange(n) == 0, 0.0, np.inf), {}
+    for i, c in enumerate(raw):
+        if c.isspace():
+            continue
+        cost = fit[width[i]]
+        if i in known:
+            cost = cost + 3 * np.minimum(abs((begin[:, None] + end[None, :]) / 2 - known[i]) / unit, 2)
+        total = best[:, None] + cost
+        back[i] = total.argmin(0)
+        best = total.min(0) + 4 * dark - 1.5 * np.minimum(gap, 0.4)
+    if not np.isfinite(best[-1]):       # 字の数だけの切れ目がない
+        edges = _even_edges(row, width)
+        return [(int(a), max(int(a), int(b) - 1)) for a, b in zip(edges, edges[1:])]
+    out, k = [(right - 1, right - 1)] * len(raw), n - 1
+    for i in reversed(range(len(raw))):
+        if i in back:
+            j = back[i][k]
+            out[i], k = (int(begin[j]), int(end[k])), j
+        else:
+            out[i] = (int(at[k]), int(at[k]))       # 空白
+    return out
 
 
 def _char_col(row: RowInk, x: float) -> float:
@@ -1059,7 +1251,7 @@ def _alternatives(field: dict, kept: list[tuple[Line, _Choice]], whole_field: bo
         out.append({"label": label, "target": _target(field, "spans", spans, text, source)})
 
     if whole_field:
-        out.append({"label": "欄全体", "target": _target(field, "field", [])})
+        out.append({"label": "答案全体", "target": _target(field, "field", [])})
     (first_line, first), (last_line, last) = kept[0], kept[-1]
     name = "字" if last_line.script == "ja" else "語"
     if last.last + 1 < len(last.units):

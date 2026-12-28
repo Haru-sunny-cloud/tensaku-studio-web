@@ -19,7 +19,7 @@ SEEN_TOGETHER = 0.35    # 大問の頭を上に出した時に、いっしょに
 _MAIN = re.compile(r"(\d{1,2})(?=\s|$)")
 _SUB = re.compile(r"(?:問\s*(\d{1,2})|\((\d{1,2})\))\s*配点:")
 _LISTED = re.compile(r"(?:問\s*(\d{1,2})|\((\d{1,2})\))(?!\d)")
-_MODEL = re.compile(r"(解答|正解|模範解答|訳)例|正解[::]")
+_MODEL = re.compile(r"(解答|正解|模範解答|訳)例|正解[::]|^区分\s*\d+\)|」\s*:\s*\d+\s*点")       # 正解の文を区分に分けて載せた物も
 _ID = re.compile(r"(?:問(\d{1,2})|\((\d{1,2})\)|(\d{1,2}))")
 
 
@@ -66,7 +66,7 @@ def key_places(pdf: str | Path, question_ids: list[str]) -> dict[str, KeyPlace]:
             main, heading, entry, listing = m.group(1), (page, y), None, False
         if m := _SUB.match(text):
             entry = ((main, m.group(1) or m.group(2)), (page, y))
-        elif entry and _MODEL.search(text):         # 解答例まで載っている採点基準だけを使う
+        elif entry and _MODEL.search(text):         # 正解の文まで載っている採点基準だけを使う
             rubric.setdefault(*entry)
         if text.startswith("【"):
             listing = text.startswith("【解答")

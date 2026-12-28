@@ -1,9 +1,32 @@
 /** 書く手が止まるたびに裏で組み、答案の紙の赤入れを新しくする。押すボタンはない */
 import { useEffect } from 'react';
-import { buildRequester, useCurrent, useStudio } from '../store/studioStore';
+import { useLate } from './late';
+import { buildRequester, useCurrent, useStudio, type Studio } from '../store/studioStore';
 
 /** 最後の保存から、組み始めるまで */
 const WAIT = 500;
+
+/** いま紙の赤入れを組み直していて、もう見せてよい長さになっているか */
+export function useBuilding(): boolean {
+  const { key } = useCurrent();
+  const status = useStudio((s) => s.builds[key]?.current?.status);
+  return useLate(status === 'queued' || status === 'running');
+}
+
+/** 出ている紙（赤入れか、続きのページ）が、いまの内容より古いか。組み終わっても、絵が替わるまでは古い */
+export const isPaperOld = ({ builds, inks, builtRevisions, pagesLoading }: Pick<Studio, 'builds' | 'inks' | 'builtRevisions' | 'pagesLoading'>,
+  key: string, revision: number | undefined): boolean => {
+  const build = builds[key];
+  if (!build?.last_success || build.current?.status === 'failed') return false;
+  const asked = builtRevisions[key];
+  return !build.up_to_date || inks[key]?.id !== build.last_success.id || pagesLoading > 0
+    || (asked !== undefined && revision !== undefined && asked !== revision);
+};
+
+export function usePaperOld(): boolean {
+  const { answer, key } = useCurrent();
+  return useStudio((s) => isPaperOld(s, key, answer?.revision));
+}
 
 export function useLiveBuild() {
   const { answer, key } = useCurrent();
@@ -30,5 +53,11 @@ export function useLiveBuild() {
   }, [running, refreshBuild]);
 
   const done = state?.last_success?.id;
-  useEffect(() => { if (done) void loadInk(); }, [key, done, loadInk]);
+  const inked = useStudio((s) => s.inks[key]?.id);
+  useEffect(() => {
+    if (!done || inked === done) return;
+    void loadInk();
+    const t = window.setInterval(() => void loadInk(), 3000);     // 受け取れなかった時は、また取る
+    return () => window.clearInterval(t);
+  }, [key, done, inked, loadInk]);
 }

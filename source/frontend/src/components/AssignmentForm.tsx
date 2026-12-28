@@ -8,10 +8,10 @@ import { CircleAlert, Ellipsis, Plus, X } from 'lucide-react';
 import type { Method } from '../types/contract';
 import {
   MAX_QUESTIONS, changeMethodFrom, hasRules, mismatchesOf, newQuestion, nextKey, nextPoints, nextQuestionId, partsOf, positive, typeQuestionId,
-  type AssignmentDraft, type ItemRow, type Part, type QuestionRow, type SectionRow,
+  type AssignmentDraft, type OpenParts, type ItemRow, type Part, type QuestionRow, type SectionRow,
 } from '../lib/assignmentDraft';
 import { methodLabel } from '../lib/labels';
-import { Box, BoxRow, Button, IconButton, Input, Menu, SectionTitle, Select, type MenuItem } from '../ui';
+import { Box, BoxRow, Button, IconButton, Input, Menu, SectionTitle, Select, cx, type MenuItem } from '../ui';
 
 const METHODS: { value: Method; label: string; about: string }[] = [
   { value: '減点', label: methodLabel.減点, about: '満点から引く' },
@@ -67,10 +67,24 @@ function resize(questions: QuestionRow[], count: number): QuestionRow[] {
   return next;
 }
 
+/** 行を足したら、その行の1つ目の欄へ入力先を移す。足したボタンに残すと、続けて打った字の行き先がない */
+function useNewRow() {
+  const root = useRef<HTMLDivElement>(null);
+  const added = useRef(false);
+  useEffect(() => {
+    if (!added.current) return;
+    added.current = false;
+    const rows = root.current?.querySelectorAll<HTMLInputElement>('[data-row-first]');
+    rows?.[rows.length - 1]?.focus();
+  });
+  return { root, added };
+}
+
 /** 続きの行の左の名前。2行目からは、場所だけ空ける */
 const Key = ({ children }: { children?: ReactNode }) => <span className="t3-question-key">{children}</span>;
 
 function Sections({ q, previous, onChange }: { q: QuestionRow; previous: QuestionRow | null; onChange: (q: QuestionRow) => void }) {
+  const { root, added } = useNewRow();
   const set = (sections: SectionRow[]) => onChange({ ...q, sections });
   const edit = (key: number, patch: Partial<SectionRow>) => set(q.sections.map((x) => (x.key === key ? { ...x, ...patch } : x)));
   const remove = (key: number) => onChange({
@@ -86,11 +100,11 @@ function Sections({ q, previous, onChange }: { q: QuestionRow; previous: Questio
     onChange({ ...q, sections: sections.map((s) => ({ ...s, id: q.sections.find((x) => x.name.trim() === s.name.trim())?.id ?? '' })), items });
   };
   return (
-    <div role="group" aria-label={`問${q.id}の区分`} data-part="sections">
+    <div ref={root} role="group" aria-label={`問${q.id}の区分`} data-part="sections">
       {q.sections.map((s, i) => (
         <BoxRow key={s.key} kind="sub">
           <Key>{i === 0 && '区分'}</Key>
-          <Input className="min-w-0 flex-1" aria-label={`区分${i + 1}の名前`} placeholder="例：文構造、和訳" value={s.name}
+          <Input className="min-w-0 flex-1" data-row-first aria-label={`区分${i + 1}の名前`} placeholder="例：文構造、和訳" value={s.name}
             onChange={(e) => edit(s.key, { name: e.target.value })} />
           <Input inputMode="numeric" className="is-points t3-num" aria-label={`区分${i + 1}の配点`} placeholder="配点" value={s.max}
             onChange={(e) => edit(s.key, { max: e.target.value })} />
@@ -100,7 +114,10 @@ function Sections({ q, previous, onChange }: { q: QuestionRow; previous: Questio
       ))}
       <BoxRow kind="sub" className="flex-wrap">
         <Key>{!q.sections.length && '区分'}</Key>
-        <Button size="small" variant="ghost" onClick={() => set(q.sections.length ? [...q.sections, blankSection()] : [blankSection(), blankSection()])}>
+        <Button size="small" variant="ghost" onClick={() => {
+          added.current = q.sections.length > 0;
+          set(q.sections.length ? [...q.sections, blankSection()] : [blankSection(), blankSection()]);
+        }}>
           <Plus aria-hidden />{q.sections.length ? '区分を足す' : '区分に分ける'}
         </Button>
         {previous && <Button size="small" variant="ghost" onClick={copy}>問{previous.id}の区分を写す</Button>}
@@ -111,11 +128,12 @@ function Sections({ q, previous, onChange }: { q: QuestionRow; previous: Questio
 }
 
 function Items({ q, onChange }: { q: QuestionRow; onChange: (q: QuestionRow) => void }) {
+  const { root, added } = useNewRow();
   const set = (items: ItemRow[]) => onChange({ ...q, items });
   const edit = (key: number, patch: Partial<ItemRow>) => set(q.items.map((x) => (x.key === key ? { ...x, ...patch } : x)));
   const sections = q.sections.map((s, n) => ({ value: `${s.key}`, label: s.name.trim() || `区分${n + 1}` }));
   return (
-    <div role="group" aria-label={`問${q.id}の基準の項目`} data-part="items">
+    <div ref={root} role="group" aria-label={`問${q.id}の基準の項目`} data-part="items">
       {q.items.map((item, i) => (
         <BoxRow key={item.key} kind="sub">
           <Key>{i === 0 && '基準の項目'}</Key>
@@ -124,7 +142,7 @@ function Items({ q, onChange }: { q: QuestionRow; onChange: (q: QuestionRow) => 
               value={(sections.find((s) => s.value === `${item.section}`) ?? sections[0]).value}
               onChange={(v) => edit(item.key, { section: Number(v) })} />
           )}
-          <Input className="min-w-0 flex-1" aria-label="基準の内容" placeholder="例：時制を正しく訳せている" value={item.label}
+          <Input className="min-w-0 flex-1" data-row-first aria-label="基準の内容" placeholder="例：時制を正しく訳せている" value={item.label}
             onChange={(e) => edit(item.key, { label: e.target.value })} />
           <Input inputMode="numeric" className="is-points t3-num" aria-label="基準の点" placeholder="点" value={item.points}
             onChange={(e) => edit(item.key, { points: e.target.value })} />
@@ -133,7 +151,7 @@ function Items({ q, onChange }: { q: QuestionRow; onChange: (q: QuestionRow) => 
       ))}
       <BoxRow kind="sub" className="flex-wrap">
         <Key>{!q.items.length && '基準の項目'}</Key>
-        <Button size="small" variant="ghost" onClick={() => set([...q.items, blankItem(q)])}><Plus aria-hidden />基準の項目を足す</Button>
+        <Button size="small" variant="ghost" onClick={() => { added.current = true; set([...q.items, blankItem(q)]); }}><Plus aria-hidden />基準の項目を足す</Button>
         {!q.items.some((i) => i.label.trim()) && (
           <span className="t3-small t3-muted ml-auto">足さなければ「正答」で採点します</span>
         )}
@@ -142,9 +160,14 @@ function Items({ q, onChange }: { q: QuestionRow; onChange: (q: QuestionRow) => 
   );
 }
 
-function QuestionLine({ q, previous, initialOpen, onChange, onMethod, onTypeId, onPointsEnter, onEnter, onRemove }: {
-  q: QuestionRow; previous: QuestionRow | null; initialOpen: boolean;
-  onChange: (q: QuestionRow) => void; onMethod: (method: Method) => void; onTypeId: (id: string) => void; onPointsEnter: (back: boolean) => void; onEnter: () => void; onRemove?: () => void;
+/** 用紙を読んでいる間の、これから埋まる欄。打てばふつうの欄になる。late になるまでは、空のまま待つ */
+const readingField = (on: boolean, late: boolean, className: string, placeholder = '') => (on ? {
+  className: cx(className, late && 't3-reading'), 'aria-busy': true, placeholder: late ? placeholder : '',
+} : { className });
+
+function QuestionLine({ q, reading, late, previous, initialOpen, onChange, onMethod, onTypeId, onPointsEnter, onRemove }: {
+  q: QuestionRow; reading: boolean; late: boolean; previous: QuestionRow | null; initialOpen: boolean;
+  onChange: (q: QuestionRow) => void; onMethod: (method: Method) => void; onTypeId: (id: string) => void; onPointsEnter: (back: boolean) => void; onRemove?: () => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<HTMLElement | null>(null);
@@ -182,7 +205,7 @@ function QuestionLine({ q, previous, initialOpen, onChange, onMethod, onTypeId, 
     // しまってあるだけで、採点には使われる
     hint: !open.includes(p.id) && isFilled(q, p.id) ? '入力済み' : undefined,
   }));
-  if (onRemove) items.push('line', { label: 'この設問を消す', onSelect: onRemove });
+  if (onRemove) items.push('line', { label: <span style={{ paddingLeft: 24 }}>この設問を消す</span>, onSelect: onRemove });
 
   /** 配点を打って Enter で、次の設問の配点へ。窓の「添削を始める」は押さない */
   const pointsKey = (e: KeyboardEvent) => {
@@ -193,28 +216,27 @@ function QuestionLine({ q, previous, initialOpen, onChange, onMethod, onTypeId, 
   };
 
   const summary = summaryOf(q);
+  const wrong = mismatchesOf(q);
   const method = METHODS.find((m) => m.value === q.method);
   return (
-    <div ref={root} role="group" aria-label={`問${q.id}`} className="t3-question" onFocusCapture={onEnter}>
+    <div ref={root} role="group" aria-label={`問${q.id}`} className="t3-question">
       <BoxRow kind="tight">
-        <Input className="is-id" aria-label="番号" placeholder="番号" value={q.id} onChange={(e) => onTypeId(e.target.value)} />
-        <Input inputMode="numeric" className="is-points t3-num" data-question-points aria-label={`問${q.id}の配点`} placeholder="配点" value={q.max}
+        <Input aria-label="番号" placeholder="番号" value={reading ? '' : q.id} {...readingField(reading, late, 'is-id')} onChange={(e) => onTypeId(e.target.value)} />
+        <Input inputMode="numeric" data-question-points aria-label={`問${q.id}の配点`} placeholder="配点" value={q.max}
+          {...readingField(reading && !q.max, late, 'is-points t3-num')}
           enterKeyHint="next" onKeyDown={pointsKey}
           onChange={(e) => onChange({ ...q, max: e.target.value })} />
-        <Select className="is-method" aria-label={`問${q.id}の採点のしかた`} title={method && `${method.label}（${method.about}）`}
+        <Select className={cx('is-method', reading && late && q.method === '減点' && 't3-reading')} aria-label={`問${q.id}の採点のしかた`} title={method && `${method.label}（${method.about}）`}
           options={METHODS} value={q.method} onChange={changeMethod} />
-        <span className="t3-small t3-muted min-w-0 flex-1 truncate" title={summary || undefined}>{summary}</span>
+        {/* 合わない所も、決まりの要約と同じ場所に出す。行を差し込むと、打っている欄が下へ動く */}
+        <span role="status" className="t3-small t3-muted flex min-w-0 flex-1 items-center gap-1.5" title={wrong.join('\n') || summary || undefined}>
+          {wrong.length > 0 && <CircleAlert aria-hidden className="t3-warn" />}
+          <span className={cx('min-w-0 truncate', wrong.length > 0 && 'text-(--t3-ink)')}>{wrong.length > 1 ? `${wrong[0]} ほか${wrong.length - 1}つ` : wrong[0] ?? summary}</span>
+        </span>
         <IconButton label={`問${q.id}の決まりと操作`} aria-haspopup="menu" aria-expanded={!!menu} on={!!menu}
           onClick={(e) => setMenu(menu ? null : e.currentTarget)}><Ellipsis aria-hidden /></IconButton>
         {menu && <Menu anchor={menu} label={`問${q.id}の決まりと操作`} items={items} onClose={() => setMenu(null)} />}
       </BoxRow>
-
-      {/* 打っている間に何度も変わるので、割り込む読み上げ（Notice の alert）にはしない */}
-      {mismatchesOf(q).map((m) => (
-        <BoxRow key={m} kind="sub">
-          <div role="status" className="t3-notice is-warn flex-1"><CircleAlert aria-hidden /><div>問{q.id}: {m}</div></div>
-        </BoxRow>
-      ))}
 
       {shows('sections') && <Sections q={q} previous={previous} onChange={onChange} />}
       {shows('cap') && (
@@ -230,14 +252,21 @@ function QuestionLine({ q, previous, initialOpen, onChange, onMethod, onTypeId, 
   );
 }
 
-export function AssignmentForm({ draft, onChange, files, onQuestion }: {
-  /** 書く設問を替えた時。横の解答解説を、その設問の所へ動かす */
-  onQuestion?: (id: string) => void;
+export function AssignmentForm({ draft, onChange, files, reading, missed, place, joined }: {
+  /** 用紙を読んでいる間だけ渡す。これから埋まる所と、待ちを見せ始めてよいか */
+  reading?: OpenParts & { late: boolean };
+  /** 答案から設問を読み取れず、まだ何も入れていない */
+  missed?: boolean;
   draft: AssignmentDraft; onChange: (next: AssignmentDraft) => void;
   /** 「課題」の箱の先頭に置く、受け取った PDF の行 */
   files?: ReactNode;
+  /** 同じ講座がもうある時の、入れ先を選ぶ行 */
+  place?: ReactNode;
+  /** 今ある講座に足す。設問はその講座の物を使うので、出さない */
+  joined?: boolean;
 }) {
   const { questions } = draft;
+  const late = !!reading?.late;
   const list = useRef<HTMLDivElement>(null);
   const movePoints = (at: number, back: boolean) => {
     const to = nextPoints(at, questions.length, back);
@@ -274,28 +303,35 @@ export function AssignmentForm({ draft, onChange, files, onQuestion }: {
         {files}
         <label className="t3-box-row">
           <span className="t3-box-key">講座の名前</span>
-          <Input data-autofocus autoFocus className="min-w-0 flex-1" placeholder="例：英語 基礎演習" value={draft.course}
+          <Input data-autofocus autoFocus placeholder="例：英語 基礎演習" value={draft.course}
+            {...readingField(!!reading?.course, late, 'min-w-0 flex-1', '読み取り中')}
             onChange={(e) => onChange({ ...draft, course: e.target.value })} />
         </label>
         <label className="t3-box-row">
           <span className="t3-box-key">第何回</span>
-          <Input inputMode="numeric" className="is-round t3-num" value={draft.round}
-            onChange={(e) => onChange({ ...draft, round: e.target.value })} />
+          <Input inputMode="numeric" value={reading?.round ? '' : draft.round} {...readingField(!!reading?.round, late, 'is-round t3-num')}
+            onChange={(e) => onChange({ ...draft, round: e.target.value, roundSet: true })} />
         </label>
+        {place}
       </Box>
+      {!joined && <>
 
-      <SectionTitle className="is-split"><span>設問</span><span className="t3-muted t3-num">合計 {total}点</span></SectionTitle>
+      <SectionTitle className="is-split"><span>設問</span><span role="status" className="t3-muted t3-num">{reading?.questions ? late && '読み取り中' : missed && !total ? '読み取れませんでした。手で入れてください' : `合計 ${total}点`}</span></SectionTitle>
       <Box ref={list}>
         {questions.map((q, i) => (
-          <QuestionLine key={q.key} q={q}
+          <QuestionLine key={q.key} q={q} reading={!!reading?.questions} late={late}
             previous={questions.slice(0, i).reverse().find((x) => x.sections.length > 0) ?? null}
             initialOpen={q.saved !== null && (q.sections.length > 0 || q.items.length > 0 || !!q.cap) && questions.length <= 3}
             onChange={(next) => set(questions.map((x) => (x.key === q.key ? next : x)))}
             onMethod={(method) => set(changeMethodFrom(questions, i, method))}
             onTypeId={(id) => set(typeQuestionId(questions, i, id))}
             onPointsEnter={(back) => movePoints(i, back)}
-            onEnter={() => onQuestion?.(q.id)}
             onRemove={questions.length > 1 ? () => set(questions.filter((x) => x.key !== q.key)) : undefined} />
+        ))}
+        {reading?.questions && late && [1, 2].map((n) => (
+          <BoxRow key={n} kind="tight" aria-hidden>
+            {[80, 64, 112].map((width) => <span key={width} className="t3-reading t3-reading-block" style={{ width }} />)}
+          </BoxRow>
         ))}
         <BoxRow className="is-last">
           <Button size="small" variant="ghost" disabled={questions.length >= MAX_QUESTIONS} onClick={() => set(resize(questions, questions.length + 1))}>
@@ -309,7 +345,7 @@ export function AssignmentForm({ draft, onChange, files, onQuestion }: {
           )}
           <label className="t3-small t3-muted ml-auto flex items-center gap-2">
             設問の数
-            <Input inputMode="numeric" className="is-count t3-num" value={count}
+            <Input inputMode="numeric" className="is-count t3-num" value={reading?.questions && count === '1' ? '' : count}
               onChange={(e) => changeCount(e.target.value)} onBlur={settleCount}
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); settleCount(); } }} />
           </label>
@@ -318,6 +354,7 @@ export function AssignmentForm({ draft, onChange, files, onQuestion }: {
       {questions.length > 1 && (
         <p className="t3-small is-lines t3-muted mt-2 px-4">番号と採点のしかたは、同じ大問の続きにも入ります。違う所だけ直してください。</p>
       )}
+      </>}
     </>
   );
 }

@@ -25,6 +25,14 @@ function load(): Memory {
   return cache;
 }
 
+function store() {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(load()));
+  } catch {
+    /* 保存できなくても、開いている間は覚えている */
+  }
+}
+
 const center = (f: Field) => ({ page: f.page, x: (f.box[0] + f.box[2]) / 2, y: (f.box[1] + f.box[3]) / 2 });
 
 function nearest(slots: Slot[], field: Field): number {
@@ -50,11 +58,18 @@ export function rememberSection(pid: string, assignmentId: string, questionId: s
   if (at < 0) slots.push(slot);
   else slots[at] = slot;
   memory[key] = slots;
-  try {
-    localStorage.setItem(KEY, JSON.stringify(memory));
-  } catch {
-    /* 保存できなくても、開いている間は覚えている */
-  }
+  store();
+}
+
+/** 設問の番号が変わったら、覚えた区分も新しい番号へ移す。消した設問の分は捨てる */
+export function renumberSections(pid: string, assignmentId: string, to: (questionId: string) => string | null) {
+  const head = `${pid}/${assignmentId}/`;
+  cache = Object.fromEntries(Object.entries(load()).flatMap(([key, slots]) => {
+    if (!key.startsWith(head)) return [[key, slots]];
+    const id = to(key.slice(head.length));
+    return id ? [[head + id, slots]] : [];
+  }));
+  store();
 }
 
 /** 区分が1つならそれ。2つ以上なら、同じ枠で前に選んだ区分。なければ null（未選択） */

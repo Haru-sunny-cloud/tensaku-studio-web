@@ -15,7 +15,7 @@ import zipfile
 from collections import deque
 from concurrent.futures import Future
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 
 class InOrder:
@@ -206,27 +206,47 @@ class Layouts(Builds):
     def __init__(self, jobs):
         super().__init__(jobs, None)
 
+    async def _shown(self, pid: str) -> None:
+        """答案を受け取った返事を先に出し、画面が知らせを待ち始めるまで待つ。先に探し始めると手がふさがり、答案も進みも出ない。"""
+        for _ in range(10):
+            await asyncio.sleep(0.2)
+            if self.jobs._hub._listeners.get(pid):
+                return
+
     async def _go(self, work, args) -> None:
         import reading
         async with self.lock:
             if work.__name__ == "_run":
                 pid, job, find, failed = args
+                await self._shown(pid)
+                if _rest is not None:       # 先回りの読み取りは、ここで本番に替わる。読み終えた字は控えに残っている
+                    _rest.cancel()
                 try:
-                    found = await reading.settle(lambda: find(*self.jobs._store.get_answer(pid, job.answer_id)))
+                    store, told = self.jobs._store, 0
+                    _, answer = store.get_answer(pid, job.answer_id)
+
+                    def tell(share: float) -> None:
+                        nonlocal told
+                        if (now := int(share * 100)) > told:
+                            told = now
+                            self.jobs._publish(pid, job.model_copy(update={"status": "running", "progress": now / 100}))
+                    found = await _in_steps(store.normalized_pdf(pid, answer.id), answer.normalized_sha256, answer.page_count,
+                                            lambda: find(*store.get_answer(pid, job.answer_id)), tell, analysis=0.15)
                     args = (pid, job, lambda *_: found, failed)
                 except Exception:       # noqa: BLE001  理由は、いつもの処理がもう一度出す
                     pass
             work(*args)
 
 
-READS = re.compile(r"/(read-sheet|snap|snap/adjust|reading|units|clusters)$")       # 何度動かしても、保存した物が変わらない要求
+READS = re.compile(r"/(read-sheet|check-pdf|snap|snap/adjust|snap/letters|reading|units|clusters)$")       # 何度動かしても、保存した物が変わらない要求
 
 
-def start(ask, read) -> None:
+def start(ask, read, sheet) -> None:
     """画面の係の側。いつものサーバーを、通信なしで使える形で始める。"""
-    global app
+    global app, _sheet
     from app import main
     import reading
+    _sheet = sheet
     reading.install(read)
     app = main.app
     studio = app.state.studio
@@ -238,7 +258,103 @@ def start(ask, read) -> None:
 async def handle(method: str, url: str, headers: list, body: bytes) -> tuple[int, list, bytes]:
     import reading
     call = lambda: _handle(method, url, headers, body)
-    return await (reading.settle(call) if READS.search(url.partition("?")[0]) else call())
+    path, _, query = url.partition("?")
+    sheet = None
+    if path.endswith("/read-sheet") and (ticket := parse_qs(query).get("ticket", [""])[0]):
+        with contextlib.suppress(Exception):        # 読めない PDF などの理由は、いつもの処理が言う
+            sheet = await _read_sheet(ticket, headers, body)
+        url = path      # 進みは、もう出し終えた
+    reply = await (reading.settle(call) if READS.search(path) else call())
+    if sheet:
+        global _rest
+        if _rest is not None:
+            _rest.cancel()
+        _rest = asyncio.ensure_future(_read_answers(sheet))
+    return reply
+
+
+async def _in_steps(path: Path, key: str, count: int, work, tell, *, analysis: float):
+    """`work`（用紙の読み取りか枠探し）を、1ページ・1行ごとに手を離しながら動かし、終わった分（0〜1）を `tell` へ渡す。
+
+    手を離す間に、画面への返事と知らせが出ていく。進みは、見終わったページと読み終わった行の数。analysis は、線を見る仕事の分。
+    """
+    import reading
+    best, lines, read = 0.0, set(), set()
+
+    def step(share: float) -> None:
+        nonlocal best
+        best = max(best, share)      # 読む行が後から見つかっても、戻さない
+        tell(best)
+
+    def one(name: str) -> None:
+        read.add(name)
+        if lines:
+            step(analysis + (1 - analysis) * len(read & lines) / (len(lines) + 1))
+
+    def look():
+        try:
+            return work()
+        finally:
+            lines.update(reading.wanted)
+    step(0)
+    for n in range(1, count + 1):
+        await asyncio.sleep(0)
+        app.state.studio.detector.page(path, n, key)
+        step(analysis * n / count)
+    await asyncio.sleep(0)
+    reading.progress.append(one)
+    try:
+        return await reading.settle(look)
+    finally:
+        reading.progress.remove(one)
+
+
+_rest: asyncio.Task | None = None
+_sheet = None       # 用紙の読み取りの進みを、画面へ送る口
+
+
+async def _read_answers(sheet: bytes) -> None:
+    """課題を入力している間に、解答欄の字も1行ずつ読んでおく。「添削を始める」の後の枠探しが、待たずに済む。"""
+    import tempfile
+
+    from app.storage import sha256
+    import reading
+    key = sha256(sheet)
+    with tempfile.TemporaryDirectory() as folder, contextlib.suppress(Exception):       # 先回りなので、できなくても困らない
+        path = Path(folder) / "sheet.pdf"
+        path.write_bytes(sheet)
+        for _ in range(3):
+            await asyncio.sleep(0.3)
+            if not await reading.ahead(lambda: app.state.studio.detector.detect(path, doc_key=key)):
+                return
+
+
+async def _read_sheet(ticket: str, headers: list, body: bytes) -> bytes:
+    """用紙を先に読んでおき、進みを出す。1ページ・1行ごとに手を離すので、その間に画面へ返事ができる。
+
+    結果は控えに残り、いつもの処理は、それを使って一度で終わる。進みは、見終わったページと読み終わった行の数。
+    尋ねられて答えるのでは、線を見る重い仕事の間に答えられず、何も出ない時間ができる。こちらから送る。
+    """
+    import tempfile
+
+    from app.cv.ocr_engine import OcrEngine
+    from app.storage import inspect_pdf, sha256
+    from starlette.requests import Request
+    import reading
+    studio = app.state.studio
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+    kinds = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers]
+    async with Request({"type": "http", "method": "POST", "headers": kinds}, receive).form() as form:
+        normalized, count, *_ = inspect_pdf(await form["file"].read())
+    key = sha256(normalized)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sheet.pdf"
+        path.write_bytes(normalized)
+        await _in_steps(path, key, count, lambda: studio.detector.read_sheet(path, doc_key=key),
+                        lambda share: _sheet(ticket, int(share * 100)), analysis=0.4)
+    return normalized
 
 
 async def _handle(method: str, url: str, headers: list, body: bytes) -> tuple[int, list, bytes]:
@@ -246,7 +362,8 @@ async def _handle(method: str, url: str, headers: list, body: bytes) -> tuple[in
     sent, status, out, given = [], 500, [], False
     scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http",
              "path": unquote(path), "raw_path": path.encode(), "query_string": query.encode(), "root_path": "",
-             "headers": [(b"host", b"127.0.0.1:8765"), *((k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers)],
+             # 届くのは自分のページからの要求だけ。置き場の Origin を付けたままだと、入口の検査が断る（書体の読み込みなど）
+             "headers": [(b"host", b"127.0.0.1:8765"), *((k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers if k.lower() != "origin")],
              "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8765)}
 
     async def receive():

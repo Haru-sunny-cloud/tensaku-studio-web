@@ -1,6 +1,5 @@
 /** 課題を作る・直す画面の入力と、サーバーへ送る形との行き来 */
 import type { Assignment, AssignmentInput, Method, Question, QuestionType, SheetReading } from '../types/contract';
-import { methodLabel } from './labels';
 
 export const MAX_QUESTIONS = 60;
 
@@ -48,6 +47,8 @@ export interface QuestionRow {
 export interface AssignmentDraft {
   course: string;
   round: string;
+  /** 回を、人が打ったか用紙から読んだ。まだなら、出ている「1」は仮の値 */
+  roundSet?: boolean;
   questions: QuestionRow[];
 }
 
@@ -78,9 +79,13 @@ export const newQuestion = (id: string, max = '', method: Method = '減点', typ
 
 export const emptyDraft = (): AssignmentDraft => ({ course: '', round: '1', questions: [newQuestion('1')] });
 
-/** まだ何も書いていない下書きか */
-export const isUntouched = (d: AssignmentDraft) => !d.course.trim() && d.questions.length === 1
-  && !d.questions[0].typed && !d.questions[0].max.trim() && !hasRules(d.questions[0]);
+/** 用紙から読んだ物を、まだ入れてよい所。人が書いた所は false（設問は、番号・数・決まりのどれかを決めていたら全部） */
+export const openFor = (d: AssignmentDraft) => ({
+  course: !d.course.trim(),
+  round: !d.roundSet,
+  questions: d.questions.length === 1 && !d.questions[0].typed && !hasRules(d.questions[0]),
+});
+export type OpenParts = ReturnType<typeof openFor>;
 
 /** 用紙から読んだ物を下書きにする。小さい配点（4点まで）は記号や語句で答える設問がほとんどなので ○× にしておく */
 export function draftFromSheet(sheet: SheetReading): AssignmentDraft {
@@ -89,11 +94,28 @@ export function draftFromSheet(sheet: SheetReading): AssignmentDraft {
   return {
     course: sheet.title.slice(0, round ? round.index : undefined).trim(),
     round: round?.[1].normalize('NFKC') ?? '1',
+    roundSet: true,
     questions: sheet.questions.length
       ? sheet.questions.map((q) => ({
         ...newQuestion(q.id, q.points === null ? '' : `${q.points}`, q.points !== null && q.points <= 4 ? '一致' : '減点'), typed: true,
       }))
       : [newQuestion('1')],
+  };
+}
+
+/** 用紙から読んだ物で、空いている所だけを埋める。待つ間に人が書いた所は変えない */
+export function fillFromSheet(d: AssignmentDraft, sheet: SheetReading): AssignmentDraft {
+  const read = draftFromSheet(sheet);
+  const open = openFor(d);
+  const [own] = d.questions;
+  return {
+    course: open.course ? read.course : d.course,
+    round: open.round ? read.round : d.round,
+    roundSet: true,
+    // 1問目は、書いている途中の欄が入れ替わらないように、同じ行のまま埋める
+    questions: !open.questions ? d.questions : read.questions.map((q, i) => (i ? q : {
+      ...q, key: own.key, max: own.max.trim() ? own.max : q.max, method: own.method === '減点' ? q.method : own.method,
+    })),
   };
 }
 
@@ -157,6 +179,12 @@ export function hasTypedItems(q: Question): boolean {
     : q.items.length === 1 && q.items[0].label === '正答' && q.items[0].points === q.max_points);
 }
 
+/** 指摘の一覧に出す、区分の名前。区分がなければ基準の項目名。自動で付いた「正答」は、0点の指摘でも正解に見えるので出さない */
+export function sectionOf(q: Question | undefined, at: { item_id: string | null; section_id: string | null }): string {
+  const item = q?.items.find((x) => x.id === at.item_id);
+  return q?.sections.find((s) => s.id === (item?.section_id ?? at.section_id))?.name ?? (q && hasTypedItems(q) ? item?.label : undefined) ?? '';
+}
+
 /** 解答解説の上に出す「入力した…」の中身。ここにある物だけを名前に並べる。何もなければ空 */
 export function typedContent(questions: Question[]): string[] {
   return [
@@ -205,7 +233,7 @@ function hiddenItems(items: ItemRow[]): { row: ItemRow; label: string; points: n
 /** 「決まり」を足してある設問か */
 export const hasRules = (q: QuestionRow) => !!(q.sections.length || q.items.length || q.cap.trim() || q.prompt || q.model);
 
-/** 配点と区分・項目の点が合わない所。作る時点で、その場に出す */
+/** 配点と区分・項目の点が合わない所。設問の行の中に出すので、短く言う */
 export function mismatchesOf(q: QuestionRow): string[] {
   const max = positive(q.max);
   if (max === null) return [];
@@ -213,21 +241,21 @@ export function mismatchesOf(q: QuestionRow): string[] {
   const points = q.sections.map((s) => positive(s.max));
   if (q.sections.length && points.every((p) => p !== null)) {
     const total = points.reduce<number>((a, p) => a + (p ?? 0), 0);
-    if (total !== max) found.push(`区分の合計（${total}点）と設問の配点（${max}点）が合いません`);
+    if (total !== max) found.push(`区分の合計が${total}点（配点${max}点）`);
   }
   const items = q.items.filter((i) => i.label.trim());
   if (q.method === '減点' || !items.length) return found;
   const sum = (list: ItemRow[]) => list.reduce((a, i) => a + (positive(i.points) ?? 0), 0);
   if (!q.sections.length) {
-    if (sum(items) !== max) found.push(`${methodLabel[q.method]}の項目の合計（${sum(items)}点）と設問の配点（${max}点）が合いません`);
+    if (sum(items) !== max) found.push(`項目の合計が${sum(items)}点（配点${max}点）`);
     return found;
   }
   q.sections.forEach((s, n) => {
     const own = items.filter((i) => (i.section ?? q.sections[0].key) === s.key);
     const name = s.name.trim() || `${n + 1}つ目`;
     const limit = positive(s.max);
-    if (!own.length) found.push(`区分「${name}」に基準の項目がありません`);
-    else if (limit !== null && sum(own) !== limit) found.push(`区分「${name}」の項目の合計（${sum(own)}点）と区分の配点（${limit}点）が合いません`);
+    if (!own.length) found.push(`区分「${name}」に項目がありません`);
+    else if (limit !== null && sum(own) !== limit) found.push(`「${name}」の項目の合計が${sum(own)}点（配点${limit}点）`);
   });
   return found;
 }
@@ -272,7 +300,10 @@ export function toAssignmentInput(draft: AssignmentDraft): AssignmentInput {
     return `${base}-${n}`;
   };
   // 項目の ID は画面に出ないので、打った設問の番号と重なったら、項目のほうを替える
-  const idOf = (saved: string | undefined, base: string) => (saved && !numbers.has(saved) ? saved : fresh(base));
+  const numbered = (saved: string | undefined, base: string): { id: string; was?: string } => {
+    if (saved && !numbers.has(saved)) return { id: saved };
+    return { id: fresh(base), ...(saved ? { was: saved } : {}) };
+  };
 
   return {
     course: draft.course.trim(),
@@ -297,14 +328,15 @@ export function toAssignmentInput(draft: AssignmentDraft): AssignmentInput {
 
       const rows = q.method === '減点' ? hiddenItems(q.items)
         : q.items.filter((i) => i.label.trim()).map((row) => ({ row, label: row.label.trim(), points: positive(row.points) ?? 1 }));
-      let items = rows.map(({ row, label, points }) => ({ id: idOf(row.id, id), label, points, section_id: sectionOf(row.section) }));
+      let items = rows.map(({ row, label, points }) => ({ ...numbered(row.id, id), label, points, section_id: sectionOf(row.section) }));
       if (!items.length && q.method !== '減点') {
         items = sections.length
-          ? q.sections.map((s, n) => ({ id: idOf(q.auto[s.key], id), label: sections[n].name, points: sections[n].max_points, section_id: sections[n].id }))
-          : [{ id: idOf(q.auto[0], id), label: '正答', points: max, section_id: null }];
+          ? q.sections.map((s, n) => ({ ...numbered(q.auto[s.key], id), label: sections[n].name, points: sections[n].max_points, section_id: sections[n].id }))
+          : [{ ...numbered(q.auto[0], id), label: '正答', points: max, section_id: null }];
       }
       return {
         id,
+        ...(q.saved !== null && q.saved !== id ? { was: q.saved } : {}),
         title: q.saved === id && q.title ? q.title : `問${id}`,
         max_points: max,
         method: q.method,

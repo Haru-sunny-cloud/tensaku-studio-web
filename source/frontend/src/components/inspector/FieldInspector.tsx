@@ -1,5 +1,5 @@
 /** 枠を直している間のカード。紙の右上か、右の列の上に出す */
-import { useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Check, Plus, X } from 'lucide-react';
 import { useCurrent, useStudio } from '../../store/studioStore';
 import { fieldName, questionName, roleLabel } from '../../lib/labels';
@@ -31,6 +31,13 @@ export function FieldInspector() {
   const [templateId, setTemplateId] = useState('');
   const [templateName, setTemplateName] = useState('');
   const [redetecting, setRedetecting] = useState(false);
+  // 紙の枠を押した時や、上の欄が開いて一覧が縮んだ時も、選んだ枠の行を見える所へ寄せる
+  const row = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // 一覧の高さが決まり、送りを保つ処理（steadyScroll）が済んだ次のコマで送る
+    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => row.current?.scrollIntoView({ block: 'nearest' })); });
+    return () => cancelAnimationFrame(frame);
+  }, [selectedId]);
   if (!answer) return null;
 
   const field = answer.fields.find((f) => f.id === selectedId && !f.deleted) ?? null;
@@ -52,8 +59,8 @@ export function FieldInspector() {
           <span style={{ flex: 1 }} />
           <Button size="small" style={{ fontSize: 12 }} disabled={unconfirmed === 0 && answer.layout_status === 'confirmed'}
             onClick={() => void actions.confirmLayout(null)}>すべて確定する</Button>
-        </>}>
-        <CardSection style={{ padding: 12 }}>
+        </>}
+        head={<CardSection style={{ padding: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, height: 28, margin: '-4px -4px 6px 0' }}>
             <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
               {field ? fieldName(field, assignment) : '枠を直す'}
@@ -93,15 +100,13 @@ export function FieldInspector() {
           ) : (
             <p style={NOTE}>紙の上の枠を押すと、ここで直せます。引くと動き、角で大きさが変わります。</p>
           )}
-        </CardSection>
+        </CardSection>}>
 
         <CardSection heading={`このページの枠（${onPage.length}）`}>
-          <div className="t3-scroll" style={{ maxHeight: 200 }}>
-            {onPage.map((f) => (
-              <CardRow key={f.id} label={fieldName(f, assignment)} on={selectedId === f.id}
-                value={f.confirmed ? <Check aria-label="確認済み" /> : '未確認'} onClick={() => actions.selectField(f.id)} />
-            ))}
-          </div>
+          {onPage.map((f) => (
+            <CardRow key={f.id} ref={selectedId === f.id ? row : undefined} label={fieldName(f, assignment)} on={selectedId === f.id}
+              value={f.confirmed ? <Check aria-label="確認済み" /> : '未確認'} onClick={() => actions.selectField(f.id)} />
+          ))}
           {!onPage.length && <p style={{ ...NOTE, ...INSET }}>枠はありません。</p>}
         </CardSection>
 

@@ -1,7 +1,7 @@
 /** 紙の得点欄の所で点を付ける時の、置き場所・表示・送る値 */
 import { describe, expect, it } from 'vitest';
 import {
-  CONTROL_SIZE, itemState, judgedLoss, nextOpen, placeControls, questionPoints, toJudgement, ungradedNote,
+  CONTROL_SIZE, itemState, judgedLoss, markedTotal, nextOpen, placeControls, questionPoints, toJudgement, ungradedNote,
 } from '../src/lib/paperScore';
 import type { Answer, Field, Method, Question, Score } from '../src/types/contract';
 
@@ -18,11 +18,11 @@ const H = 850;
 const mark = question('1', '一致', [4]);
 
 describe('置き場所', () => {
-  it('得点欄の真ん中に置く。減点の設問には置かない', () => {
+  it('得点欄の真ん中に置く。減点の設問は「正しい」の ○ だけ', () => {
     const [p, ...rest] = placeControls([mark, question('2', '減点', [])], [
       field('1', 'answer', [0.1, 0.1, 0.8, 0.2]), field('1', 'score', [0.85, 0.15, 0.92, 0.19]), field('2', 'score', [0.85, 0.3, 0.92, 0.34]),
     ], W, H);
-    expect(rest).toEqual([]);
+    expect(rest.map((x) => x.kind)).toEqual(['right']);
     expect(p.kind).toBe('marks');
     expect(p.left + CONTROL_SIZE.marks.width / 2).toBeCloseTo(0.885 * W);
     expect(p.top + CONTROL_SIZE.marks.height / 2).toBeCloseTo(0.17 * H);
@@ -62,6 +62,8 @@ describe('点と「まだ」', () => {
     expect(questionPoints(null, mark)).toBe('– / 4');
     expect(ungradedNote(score(['1-0', '2-0']), [mark, q2])).toBe('まだ 2問');
     expect(ungradedNote(score([]), [mark, q2])).toBe('');
+    const both = { total: 15, questions: [{ question_id: '1', subtotal: 10 }, { question_id: '2', subtotal: 5 }] } as unknown as Score;
+    expect([markedTotal(both, new Set()), markedTotal(both, new Set(['1']))]).toEqual([15, 5]);
   });
   it('指摘 → 白紙 → 判定の順で決める。返事待ちの判定を先に見せる', () => {
     const item = q2.items[0];
@@ -84,7 +86,8 @@ describe('点と「まだ」', () => {
   });
   it('キーの後は、後ろのまだの設問へ。なければ頭から。全部付いていれば動かない', () => {
     const qs = [mark, question('d', '減点', []), q2, question('3', '一致', [1])];
-    expect(nextOpen(qs, '1', () => true)?.id).toBe('2');
+    expect(nextOpen(qs, '1', () => true)?.id).toBe('d');
+    expect(nextOpen(qs, '1', (q) => q.id !== 'd')?.id).toBe('2');
     expect(nextOpen(qs, '3', (q) => q.id !== '2')?.id).toBe('1');
     expect(nextOpen(qs, '3', () => false)).toBeNull();
     expect(nextOpen([mark], '1', () => true)).toBeNull();

@@ -34,7 +34,7 @@ const MAC = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 export const pageDpi = (width: number): 144 | 200 => (width * (window.devicePixelRatio || 1) > 1320 ? 200 : 144);
 
 /** 紙の上の場所。x・y はページの幅・高さに対する割合（0〜1） */
-export interface PdfSpot { page: number; x?: number; y: number }
+export interface PdfSpot { page: number; x?: number; y: number; /** 下の端。渡すと、倍率を変えた後もここまで見せる */ y1?: number }
 
 export interface PdfViewportOptions {
   /** 出している物の名前。変わったら頭（か startPage）から見せる */
@@ -52,7 +52,7 @@ export interface PdfViewportOptions {
   remember?: boolean;
   /** 見ているページが送りで変わったとき。1ページずつ出す画面では、出してほしいページ */
   onPage?: (page: number) => void;
-  /** 紙の大きさや窓が変わっても、同じ高さに保つ所（選んでいる語）。なければ、見ていた所を保つ */
+  /** 倍率・紙の大きさ・窓が変わっても、画面に残す所（選んでいる語・開いている設問）。なければ、見ていた所を保つ */
   anchor?: () => PdfSpot | null;
   /** 利用者が送った・拡大した後の場所（窓やパネルの大きさが変わって動いた時は呼ばない） */
   onView?: (at: ViewPlace) => void;
@@ -75,6 +75,9 @@ const zoomModeOf = (v: PdfView): ZoomMode => (v.mode === 'fitWidth' ? 'width' : 
 const pagesIn = (el: Element) => [...el.querySelectorAll<HTMLElement>('[data-page]')];
 const pageIn = (el: Element, n: number) => el.querySelector<HTMLElement>(`[data-page="${n}"]`);
 const numberOf = (p: HTMLElement) => Number(p.dataset.page);
+
+/** 長さ size の物を、room の中に収める位置。入っていればそのまま。入りきらなければ、頭を見せる */
+export const keepInside = (at: number, size: number, room: number, gap: number) => Math.max(gap, Math.min(at, room - size - gap));
 
 /** その高さにあるページ（紙と紙の間なら、上のページ） */
 const pageAt = (el: Element, y: number) => {
@@ -329,9 +332,32 @@ export function usePdfViewport(key: PdfViewKey, options: PdfViewportOptions) {
     return p ? numberOf(p) : null;
   };
 
-  /** 動かさない点を決めて倍率を変える。点を省くと、紙の見えている所の中央 */
+  /** anchor が見えていれば、倍率を変えた後もはみ出さない位置に留める */
+  const stayAt = (stage: HTMLElement, next: number) => {
+    const spot = now.current.options.anchor?.() ?? null;
+    const p = spot && pageIn(stage, spot.page);
+    if (!spot || !p) return null;
+    const r = stage.getBoundingClientRect();
+    const b = p.getBoundingClientRect();
+    const end = spot.y1 ?? spot.y;
+    const top = b.top + spot.y * b.height - r.top;
+    if (b.top + end * b.height - r.top < 0 || top > stage.clientHeight) return null;
+    const tall = (end - spot.y) * pageHeight * PX_PER_PT * next;
+    const room = stage.clientWidth - (card ? CARD_SPACE - EDGE : 0);
+    const x = spot.x ?? (r.left + room / 2 - b.left) / b.width;
+    return {
+      page: spot.page, x, y: spot.y,
+      atX: r.left + keepInside(b.left + x * b.width - r.left, 0, room, EDGE),
+      atY: r.top + keepInside(top, tall, stage.clientHeight, STAY),
+    };
+  };
+
+  /** 動かさない点を決めて倍率を変える。点を省くと、anchor か、紙の見えている所の中央 */
   const zoom = (mode: ZoomMode, clientX?: number, clientY?: number) => {
-    if (el) {
+    const next = mode === 'width' ? Math.max(0.2, fitWidth) : mode === 'page' ? Math.max(0.2, fitPage) : clampZoom(mode);
+    const stay = el && clientX === undefined ? stayAt(el, next) : null;
+    if (stay) still.current = stay;
+    else if (el) {
       const r = el.getBoundingClientRect();
       const atX = clientX ?? r.left + (el.clientWidth - (card ? CARD_SPACE - EDGE : 0)) / 2;
       const atY = clientY ?? r.top + el.clientHeight / 2;
@@ -500,7 +526,7 @@ export function usePdfViewport(key: PdfViewKey, options: PdfViewportOptions) {
   };
   const pagesStyle: CSSProperties = {
     display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16,
-    width: 'max-content', minWidth: '100%', padding: `${TOP}px ${card || over ? CARD_SPACE : EDGE}px 48px ${EDGE}px`,
+    width: 'max-content', minWidth: '100%', padding: `${TOP}px ${card || over ? CARD_SPACE : EDGE}px ${over ? UNDER_CARD : 48}px ${EDGE}px`,
   };
 
   return {
@@ -530,6 +556,10 @@ export function usePdfViewport(key: PdfViewKey, options: PdfViewportOptions) {
   };
 }
 
+/** 下に重ねる指摘の欄の分。紙の終わりまで、欄の上へ送れる */
+const UNDER_CARD = 280;
+/** 倍率を変えた後、画面に残す所の上下に空ける幅（px） */
+const STAY = 40;
 /** showHead で、見出しの上に残すすき間（px） */
 const HEAD_GAP = 12;
 const STAGE = 't3-scroll [scrollbar-gutter:stable] data-pan:cursor-grab data-[pan=drag]:cursor-grabbing [&[data-pan]_*]:pointer-events-none!';

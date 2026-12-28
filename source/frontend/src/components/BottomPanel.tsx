@@ -3,12 +3,15 @@ import { useState, type ReactNode } from 'react';
 import { ChevronRight, CircleAlert, Ellipsis, List, Sigma, X } from 'lucide-react';
 import { hasContent, useCurrent, useStudio, type BottomTab, type PendingIssue } from '../store/studioStore';
 import { deductionText, markOf, pointsOf, questionName, sortIssues } from '../lib/labels';
-import { questionPoints, ungradedNote } from '../lib/paperScore';
+import { markedTotal, printedPoints, questionPoints, ungradedNote } from '../lib/paperScore';
+import { useShown } from '../lib/heldMarks';
+import { useUnmarked } from '../lib/unmarked';
 import { readableCheck } from '../lib/buildError';
 import { namedMissing } from '../lib/focusCheck';
 import { groupChecks, type ShownCheck } from '../lib/groupChecks';
 import { blankTexts } from '../lib/missingText';
-import type { Check, IssueKind, IssueText, Question } from '../types/contract';
+import { sectionOf, hasTypedItems } from '../lib/assignmentDraft';
+import type { Check, IssueKind, IssueText } from '../types/contract';
 import { jumpTo, useAllChecks } from './bottom/Reports';
 import { blockedChecks } from './ExportDialog';
 import { IconButton, Menu } from '../ui';
@@ -32,24 +35,19 @@ export function useToFix() {
   return { stops, warns: checks.filter((c) => c.severity !== 'stop'), drafts, undecided, count: stops.length + undecided.length };
 }
 
-const ROW = 'grid min-h-7 w-full cursor-pointer grid-cols-[64px_72px_52px_minmax(0,1fr)] items-center gap-3 rounded-md px-2 text-left text-[12px] leading-4 hover:bg-(--t3-hover)';
+const ROW = 'grid min-h-7 w-full cursor-pointer grid-cols-[64px_72px_52px_minmax(0,1fr)] items-center gap-3 rounded-md px-2 text-left text-[12px] leading-4';
+const HOVER = 'hover:bg-(--t3-row-hover)';
 const MUTED = 'text-(--t3-muted-on-gray)';
-
-/** 区分がなければ基準の項目名 */
-const sectionOf = (q: Question | undefined, at: { item_id: string | null; section_id: string | null }) => {
-  const item = q?.items.find((x) => x.id === at.item_id);
-  return q?.sections.find((s) => s.id === (item?.section_id ?? at.section_id))?.name ?? item?.label ?? '';
-};
 
 function FindingRow({ on, name, section, points, mark, kind, text, target, missing, onOpen }: {
   on: boolean; name: string; section: string; points: string; mark: string; kind: IssueKind; text: IssueText;
   target: string; missing: string | undefined; onOpen: () => void;
 }) {
   // 区分も項目もない課題では、空の列を置かない
-  const divided = !!useCurrent().assignment?.questions.some((q) => q.sections.length || q.items.length);
+  const divided = !!useCurrent().assignment?.questions.some((q) => q.sections.length || hasTypedItems(q));
   const fix = text.corrected || (text.on_answer_auto ? '' : text.on_answer);
   return (
-    <button type="button" aria-current={on || undefined} onClick={onOpen} className={`${ROW} ${divided ? '' : 'grid-cols-[64px_52px_minmax(0,1fr)]!'} ${on ? 'bg-(--t3-hover)' : ''}`}>
+    <button type="button" aria-current={on || undefined} onClick={onOpen} className={`${ROW} ${divided ? '' : 'grid-cols-[64px_52px_minmax(0,1fr)]!'} ${on ? 'bg-(--t3-row-picked)' : HOVER}`}>
       <span className="truncate" title={name}>{name}</span>
       {divided && <span className={`truncate ${MUTED}`} title={section}>{section}</span>}
       <span className="t3-num truncate">{points}</span>
@@ -65,13 +63,13 @@ function FindingRow({ on, name, section, points, mark, kind, text, target, missi
 }
 
 const DraftRow = ({ draft }: { draft: PendingIssue }) => {
-  const { assignment } = useCurrent();
+  const { assignment, answer } = useCurrent();
   const on = useStudio((s) => s.pending?.id === draft.id);
   const openDraft = useStudio((s) => s.openDraft);
   const q = assignment?.questions.find((x) => x.id === draft.question_id);
   return (
     <FindingRow on={on} name={questionName(q, draft.question_id)} section={sectionOf(q, draft)} mark="" kind={draft.kind} text={draft.text}
-      points={draft.deduction === null ? '' : deductionText({ kind: draft.kind, deduction: draft.deduction })}
+      points={draft.deduction === null || !q || !answer ? '' : printedPoints(q, answer, { ...draft, deduction: draft.deduction })}
       target={draft.target.text ?? ''} missing={draft.deduction === null ? '点' : blankTexts(draft.kind, draft.text)[0]?.label}
       onOpen={() => openDraft(draft.id)} />
   );
@@ -81,7 +79,7 @@ const Empty = ({ children }: { children: ReactNode }) => <p className="p-2 text-
 
 /** 指摘を1件1行で並べる。押すと紙のその場所へ移り、カードに開く */
 function FindingRows({ drafts }: { drafts: PendingIssue[] }) {
-  const { answer, assignment, score, key } = useCurrent();
+  const { answer, assignment, score, key } = useShown();
   const texts = useStudio((s) => s.issueDrafts);
   const kinds = useStudio((s) => s.kindDrafts);
   const selected = useStudio((s) => s.selectedIssueId);
@@ -114,14 +112,14 @@ function FindingRows({ drafts }: { drafts: PendingIssue[] }) {
 
 /** 確認1件。押すと、直す欄へ移る */
 function CheckRow({ check }: { check: ShownCheck }) {
-  const { answer, assignment, score } = useCurrent();
+  const { answer, assignment, score } = useShown();
   const c = namedMissing(check);
   const issue = answer?.issues.find((i) => i.id === c.where.issue_id);
   const id = issue?.question_id ?? c.where.question_id;
   const place = (check.count ?? 0) > 1 ? '全体' : id ? `${questionName(assignment?.questions.find((q) => q.id === id), id)}${issue ? markOf(score, issue) : ''}`
     : c.where.page ? `${c.where.page}ページ` : '全体';
   return (
-    <button type="button" className={`${ROW} grid-cols-[136px_minmax(0,1fr)]! py-1.5`} onClick={() => void jumpTo(c)}>
+    <button type="button" className={`${ROW} ${HOVER} grid-cols-[136px_minmax(0,1fr)]! py-1.5`} onClick={() => void jumpTo(c)}>
       <span className="truncate" title={place}>{place}</span>
       {/* 場所は左に出すので、文の頭の「問1（ア）: 」は省く */}
       <span>{issue ? c.message.replace(/^[^:]*: /, '') : c.message}{c.fix && <span className={MUTED}>　{c.fix}</span>}</span>
@@ -154,11 +152,13 @@ function FixRows({ stops, warns, undecided }: { stops: ShownCheck[]; warns: Chec
 function ScoreRows() {
   const { answer, assignment, score } = useCurrent();
   const setActive = useStudio((s) => s.setActiveQuestion);
+  const unmarked = useUnmarked();
+  const note = ungradedNote(score, assignment?.questions ?? [], unmarked);
   if (!answer || !score) return <Empty>点はまだ計算されていません。</Empty>;
   return (
     <>
       <p className="px-2 py-1.5 text-[12px] leading-4">
-        <span className="t3-num">合計 <b className="font-semibold">{score.total}</b> / {score.max_points}{score.provisional && `・${ungradedNote(score, assignment?.questions ?? [])}`}</span>
+        <span className="t3-num">合計 <b className="font-semibold">{markedTotal(score, unmarked)}</b> / {score.max_points}{note && `・${note}`}</span>
         {score.warnings.map((w, i) => <span key={i} className="block text-(--t3-warn)">{w}</span>)}
       </p>
       {score.questions.map((sq) => {
@@ -186,9 +186,9 @@ function ScoreRows() {
           };
         });
         return (
-          <button key={sq.question_id} type="button" className={`${ROW} grid-cols-[64px_72px_minmax(0,1fr)]! items-start! py-1.5`} onClick={() => setActive(sq.question_id)}>
+          <button key={sq.question_id} type="button" className={`${ROW} ${HOVER} grid-cols-[64px_72px_minmax(0,1fr)]! items-start! py-1.5`} onClick={() => setActive(sq.question_id)}>
             <span className="truncate">{questionName(q, sq.question_id)}</span>
-            <span className="t3-num">{q && sq.items.some((i) => score.ungraded_item_ids.includes(i.item_id)) ? questionPoints(score, q) : sq.display || `${sq.subtotal} / ${sq.max_points}`}</span>
+            <span className="t3-num">{unmarked.has(sq.question_id) ? 'まだ' : q && sq.items.some((i) => score.ungraded_item_ids.includes(i.item_id)) ? questionPoints(score, q) : sq.display || `${sq.subtotal} / ${sq.max_points}`}</span>
             <span className="flex flex-wrap gap-x-4 gap-y-1">
               {sections.map((s) => (
                 <span key={s.id} className="t3-num">{s.name} {s.point}{s.note && <span className={s.note === '白紙' ? MUTED : 'text-(--t3-warn)'}>　{s.note}</span>}</span>

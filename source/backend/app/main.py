@@ -37,13 +37,13 @@ from .jobs import BuildJobs, EventHub, LayoutJobs, crashed, log, log_failure
 from .key_places import key_places
 from .models import (
     Answer, AnswerEnvelope, AnswerPatch, AnswerUpdatedEvent, ApplyTemplateRequest, AssignmentInput, AssignmentPatch, Build, BuildState,
-    CommentsPut, DetectRequest, ExportJob, ExportRequest, Field, FieldDiscard, Health, IssueCreate, IssuePatch, Job, JudgementsPut, KeyPlace, LayoutConfirm,
+    CommentsPut, CorrectPut, DetectRequest, ExportJob, ExportRequest, Field, FieldDiscard, Health, IssueCreate, IssuePatch, Job, JudgementsPut, KeyPlace, LayoutConfirm,
     LayoutPatch, Model, Nudge, OverallComment, OverallMeasure, PageUnits, Project, ProjectCreate, ProjectSummary, QuestionComment, ReadLine,
-    SampleImportRequest, SampleInfo, Score, Settings, SheetTemplate, SnapAdjustRequest, SnapCreateRequest, SnapCreateResponse, SnapRequest, SnapResponse, Target,
+    SampleImportRequest, SampleInfo, Score, Settings, SheetTemplate, SnapAdjustRequest, SnapCreateRequest, SnapCreateResponse, SnapLettersRequest, SnapRequest, SnapResponse, Target,
     TemplateCreate, TemplateUpdate, TranscriptInput,
 )
 from .settings import DATA_DIR, ENGINE_DIR, ROOT, load_settings, save_settings
-from .storage import MAX_PDF_BYTES, Store, find_answer, find_assignment, inspect_pdf, not_found
+from .storage import MAX_PDF_BYTES, Store, find_answer, find_assignment, inspect_pdf, not_found, sha256
 
 API = "/api/v1"
 HOST, PORT = "127.0.0.1", int(os.environ.get("TENSAKU_PORT") or 8765)     # 変えるのは検証のときだけ
@@ -110,6 +110,7 @@ class Studio:
         self.layouts = LayoutJobs(self.store, self.hub)
         self.builds = BuildJobs(self.store, self.hub, self.settings)
         self.key_drafts = KeyDrafts()
+        self.sheet_reads: dict[str, tuple[int, int]] = {}        # 用紙の読み取りの進み（終わった数, 全部の数）
 
     def settings(self) -> Settings:
         return load_settings(self.data_dir)
@@ -133,9 +134,9 @@ class Studio:
             score = scoring.score_answer(assignment, answer)
         except StudioError:         # 理由は `checks` に入る
             score = None
-        can_undo, can_redo = self.store.undo_state(pid, aid)
+        undo, redo = self.store.next_steps(pid, aid)
         return AnswerEnvelope(answer=answer, score=score, checks=edit_checks(assignment, answer, self.settings()),
-                              can_undo=can_undo, can_redo=can_redo)
+                              can_undo=undo is not None, can_redo=redo is not None, undo_revision=undo, redo_revision=redo)
 
     def change(self, pid: str, aid: str, revision: int | None, change: Callable[[Project, Answer], None]) -> AnswerEnvelope:
         return self.changed(pid, self.store.update_answer(pid, aid, revision, change))
@@ -540,15 +541,35 @@ def get_answer_key_places(studio: S, pid: str, asid: str) -> dict[str, KeyPlace]
 
 
 @router.post("/read-sheet")
-def read_sheet(studio: S, file: Annotated[UploadFile, File()]) -> dict[str, Any]:
-    """課題を作る前に、答案の用紙から講座名・設問番号・配点を読む。何も保存しない。"""
+def read_sheet(studio: S, file: Annotated[UploadFile, File()], ticket: str = "") -> dict[str, Any]:
+    """課題を作る前に、答案の用紙から講座名・設問番号・配点を読む。何も保存しない。ticket は、進みを尋ねる時の合い札。"""
     normalized = inspect_pdf(file.file.read(MAX_PDF_BYTES + 1))[0]
     if not studio.ocr.enabled:
         return {"title": "", "questions": []}
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / f"{uuid.uuid4().hex}.pdf"
         path.write_bytes(normalized)
-        return studio.detector.read_sheet(path)
+        key = sha256(normalized)        # 答案を足した後の枠探しで、描いたページと見た線をそのまま使う
+        if not ticket:
+            return studio.detector.read_sheet(path, doc_key=key)
+        try:
+            return studio.detector.read_sheet(path, lambda done, total: studio.sheet_reads.__setitem__(ticket, (done, total)), key)
+        finally:
+            studio.sheet_reads.pop(ticket, None)
+
+
+@router.get("/read-sheet/progress")
+def read_sheet_progress(studio: S, ticket: str) -> dict[str, Any]:
+    """読み取りの本当の進み。まだ始まっていない・終わった時は null。"""
+    done, total = studio.sheet_reads.get(ticket, (None, None))
+    return {"done": done, "total": total}
+
+
+@router.post("/check-pdf", status_code=204)
+def check_pdf(file: Annotated[UploadFile, File()], answer_sheet: bool = True) -> Response:
+    """受け取れる PDF かを、課題を作る前に確かめる。だめなら、答案を受け取る時と同じ理由で断る。何も保存しない。"""
+    inspect_pdf(file.file.read(MAX_PDF_BYTES + 1), answer_sheet=answer_sheet)
+    return Response(status_code=204)
 
 
 @router.post("/answer-key-drafts", status_code=201)
@@ -750,6 +771,21 @@ def snap_adjust(studio: S, pid: str, aid: str, body: SnapAdjustRequest) -> SnapR
                                  snap_to_ink=body.snap_to_ink, issues=_dump(answer.issues), doc_key=answer.normalized_sha256)
 
 
+@router.post(ANSWER + "/snap/letters")
+def snap_letters(studio: S, pid: str, aid: str, body: SnapLettersRequest) -> Target:
+    """続きのページの打った文をなぞって、指摘の下線を決め直す。"""
+    _, answer = studio.store.get_answer(pid, aid)
+    before = scoring.find_issue(answer, body.issue_id).target
+    field = next((f for f in scoring.answer_fields(answer) if f.id == body.field_id), None)
+    if field is None or not body.spans or any(
+            not (0 <= s.line < len(field.rows) and 0 <= s.chars[0] < s.chars[1] <= len(field.rows[s.line].text or "")) for s in body.spans):
+        raise StudioError("VALIDATION_ERROR", "下線の範囲が正しくありません。", "範囲を選び直してください。", where={"answer_id": aid, "issue_id": body.issue_id})
+    old = _dump(before.spans) if before.field_id == field.id else []
+    spans = studio.snapper.under_letters(studio.pdf(pid, answer), _dump([field])[0], _dump(body.spans), old, _dump(answer.fields),
+                                         doc_key=answer.normalized_sha256)
+    return Target(field_id=field.id, type="spans", mark="underline", spans=spans, text="", text_source=None)
+
+
 @router.post(ANSWER + "/issues", status_code=201)
 def create_issue(studio: S, pid: str, aid: str, revision: Revision, body: IssueCreate, response: Response) -> AnswerEnvelope:
     try:
@@ -798,6 +834,15 @@ def delete_issue(studio: S, pid: str, aid: str, iid: str, revision: Revision) ->
 def put_judgements(studio: S, pid: str, aid: str, revision: Revision, body: JudgementsPut) -> AnswerEnvelope:
     return studio.change(pid, aid, revision, lambda project, answer: scoring.put_judgements(
         find_assignment(project, answer.assignment_id), answer, body.judgements))
+
+
+@router.put(ANSWER + "/correct")
+def put_correct(studio: S, pid: str, aid: str, revision: Revision, body: CorrectPut) -> AnswerEnvelope:
+    """減点の設問の「正しい」（○）。"""
+    if body.carried:
+        return studio.changed(pid, studio.store.carry_correct(pid, aid, body.question_ids))
+    return studio.change(pid, aid, revision, lambda project, answer: scoring.put_correct(
+        find_assignment(project, answer.assignment_id), answer, body.question_ids, body.on))
 
 
 @router.put(ANSWER + "/comments")

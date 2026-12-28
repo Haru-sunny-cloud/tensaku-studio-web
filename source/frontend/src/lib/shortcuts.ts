@@ -5,12 +5,16 @@
 import { useEffect } from 'react';
 import { keyOf, useStudio } from '../store/studioStore';
 import { clamp } from './geometry';
+import { joinFinding } from './findingText';
+import { focusField } from './focusCheck';
 import type { Box } from '../types/contract';
 import { isHoldingInput } from './holdingInput';
 import { toggleKind } from '../components/inspector/FindingForm';
-import { holdDigit, moveRow, openFinding, pickPoint, releaseDigit } from '../components/inspector/ScoreButtons';
+import { holdDigit, moveRow, openFinding, pickByKey, releaseDigit, whenDigitReleased } from '../components/inspector/ScoreButtons';
 import { judgeByKey } from '../components/canvas/ScoreControls';
-import { JUMP_TO_QUESTION, ZOOM_WRITING } from '../components/FloatingScoreCard';
+import { ZOOM_WRITING } from '../components/FloatingScoreCard';
+import { JUMP_TO_QUESTION } from './changedPlace';
+import { closeAhead, connectShortcuts, dropShortcut, endStray, flushShortcut, focusAhead, isAhead, keepAhead, strayKey, type Key } from './typeAhead';
 
 /** 矢印キーの微調整はまとめて1回で送る */
 let nudge: { id: string; box: Box; timer: number } | null = null;
@@ -55,15 +59,65 @@ function digitUp(code: string) {
   if (digitsDown.delete(code) && !digitsDown.size) releaseDigit();
 }
 
-/** ⌘Z。消した直後は、知らせの「元に戻す」と同じことをする（書きかけは、サーバーの履歴に残らないため） */
-function undoLast() {
+const isWriting = () => {
   const s = useStudio.getState();
-  const last = s.toasts[s.toasts.length - 1];
-  if (last?.action?.label === '元に戻す') {
-    s.dismissToast(last.id);
-    last.action.run();
-  } else s.undo();
+  return (!!s.pending || !!s.selectedIssueId) && s.mode === 'annotate' && isCardShown();
+};
+
+/** 点も文も入れて保存した指摘。もう書き終えた物なので、数字1打では点を変えない */
+function isWritten(id: string): boolean {
+  const s = useStudio.getState();
+  const issue = s.project && s.answerId ? s.envelopes[keyOf(s.project.id, s.answerId)]?.answer.issues.find((i) => i.id === id) : undefined;
+  return !!issue && !!joinFinding(issue.kind, s.issueDrafts[`${keyOf(s.project!.id, s.answerId!)}/${id}`] ?? issue.text).trim();
 }
+
+/** 1字だけの近道キー。文の続きでないと分かってから呼ばれる（typeAhead.ts） */
+function press({ code, key, shift }: Key) {
+  const s = useStudio.getState();
+  const at = document.activeElement;
+  if (!s.answerId || s.modal || isTyping(at) || document.querySelector('[role="dialog"], .t3-menu')) return;
+  if (key === '?') { s.setModal('help'); return; }
+  if (code === 'KeyZ') {
+    if (!shift) window.dispatchEvent(new Event(ZOOM_WRITING));
+    return;
+  }
+  if (code === 'KeyU' || code === 'KeyH') {
+    if (!isWriting()) return;
+    if (!s.pending && s.keyGuard?.id === s.selectedIssueId) s.bumpKeyGuard();
+    else toggleKind(code === 'KeyU' ? 'うっかり' : '判読できない');
+    return;
+  }
+  // 指摘のカードのボタンにいるときは、字のキーは指摘に使う物だけ
+  if (within(at, '[data-finding-form]')) return;
+  // 指摘を書いている間は付けない（いまの設問と、書いている指摘を取り違えないため）
+  if (code === 'KeyO' || code === 'KeyX') {
+    if (!shift && !s.pending && !s.selectedIssueId && !s.isSnapping && s.mode === 'annotate') judgeByKey(code === 'KeyO' ? 'full' : 0);
+    return;
+  }
+  // 配列（US / JIS）に左右されないよう、押した字で判定する
+  switch (code) {
+    case 'KeyP': s.toggleInk(); break;
+    case 'KeyF': s.setMode(s.mode === 'adjust' ? 'annotate' : 'adjust'); break;
+    case 'KeyJ':
+    case 'KeyK': {
+      s.stepIssue(code === 'KeyJ' ? 1 : -1);
+      // 送っていく途中の数字で、保存済みの点が変わらないようにする
+      const id = useStudio.getState().selectedIssueId;
+      if (id) useStudio.setState({ keyGuard: { id, bumped: 0, another: null } });
+      break;
+    }
+    case 'KeyN': {
+      s.stepQuestion(shift ? -1 : 1);
+      const id = useStudio.getState().activeQuestionId;
+      if (id) window.dispatchEvent(new CustomEvent(JUMP_TO_QUESTION, { detail: id }));
+      break;
+    }
+  }
+}
+
+/** 字を打つのではない操作。待たせている近道キーを先に働かせる */
+export const comesAfter = (e: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'altKey'>) =>
+  !['Shift', 'Alt', 'Meta', 'Control', 'CapsLock', 'Backspace', 'Delete'].includes(e.key) && (e.key.length !== 1 || e.metaKey || e.ctrlKey || e.altKey);
 
 export function useShortcuts() {
   useEffect(() => {
@@ -72,7 +126,9 @@ export function useShortcuts() {
       if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
       // 点に使った数字の繰り返しは、入力欄へ移った後でも入れない
       if (e.repeat && digitsDown.has(e.code)) { e.preventDefault(); return; }
-      const s = useStudio.getState();
+      if (e.key === 'Escape' || (e.key === 'Enter' && (e.metaKey || e.ctrlKey))) endStray();
+      else if (comesAfter(e)) flushShortcut();
+      let s = useStudio.getState();
       const mod = e.metaKey || e.ctrlKey;
       const typing = isTyping(e.target) || isTyping(document.activeElement);
 
@@ -97,12 +153,15 @@ export function useShortcuts() {
       if (mod && e.key === 'Enter') {
         e.preventDefault();
         if (typing) (document.activeElement as HTMLElement).blur();
+        closeAhead();
         s.leaveFinding();
         return;
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        const kept = closeAhead();
         if (s.outside) s.dismissOutside();
+        else if (kept) return;
         else if (typing) {
           // 指摘・講評の欄で書いている時は、1回で閉じる。欄を離れる時に決まる物（「ほか」の点・対象の語句）は、先に決める
           const at = document.activeElement as HTMLElement | null;
@@ -128,7 +187,7 @@ export function useShortcuts() {
       if (mod && e.code === 'KeyZ') {
         e.preventDefault();
         if (e.shiftKey) s.redo();
-        else undoLast();
+        else s.undo();
         return;
       }
       if (mod) return;
@@ -139,11 +198,21 @@ export function useShortcuts() {
         return;
       }
       if (e.altKey) return;
-      if (e.code === 'KeyZ' && !e.shiftKey) {
-        e.preventDefault();
-        if (!e.repeat) window.dispatchEvent(new Event(ZOOM_WRITING));
+
+      // 1字のキーと、欄に入る前に打った文
+      const key: Key = { code: e.code, key: e.key, shift: e.shiftKey };
+      const prevent = () => e.preventDefault();
+      if (isAhead() ? keepAhead(key, e.repeat, prevent) : strayKey(key, e.repeat, prevent)) {
+        // 点に使った数字は、離すまで欄へ移らない
+        if (isAhead() && e.defaultPrevented && !e.repeat && /^(?:Digit|Numpad)[0-9]$/.test(e.code)) {
+          digitsDown.add(e.code);
+          holdDigit();
+          whenDigitReleased(focusAhead);
+        }
         return;
       }
+      // 待たせていた N や O が、いま働いたかもしれない
+      s = useStudio.getState();
 
       if (s.mode === 'adjust' && s.selectedFieldId && e.key.startsWith('Arrow')) {
         e.preventDefault();
@@ -159,9 +228,9 @@ export function useShortcuts() {
         return;
       }
 
-      const writing = (!!s.pending || !!s.selectedIssueId) && s.mode === 'annotate' && isCardShown();
+      const writing = isWriting();
       /** 開き直した保存済みの指摘。点のボタンを押すまで、キーでは変えない */
-      const guarded = !s.pending && !!s.selectedIssueId && s.keyGuard?.id === s.selectedIssueId;
+      const guarded = !s.pending && !!s.selectedIssueId && (s.keyGuard?.id === s.selectedIssueId || isWritten(s.selectedIssueId));
 
       // 全角入力のままでも数字が効くように code を見る
       const digit = /^(?:Digit|Numpad)([0-9])$/.exec(e.code);
@@ -169,17 +238,29 @@ export function useShortcuts() {
         // 語が決まるのを待つ間の数字は、直前の指摘へ誤って入るので捨てる
         if (!writing || s.isSnapping || e.repeat) {
           if (writing || s.isSnapping) e.preventDefault();
-          // 何も書いていない時は、加点の設問の点
+          // 何も書いていない時は、○×・加点の設問の点
           else if (!e.repeat && s.mode === 'annotate' && !s.pending && !s.selectedIssueId && judgeByKey(Number(digit[1]))) e.preventDefault();
           return;
         }
         e.preventDefault();
-        if (guarded) { s.bumpKeyGuard(); return; }
-        const row = openFinding()?.row;
-        if (!row) return;
+        if (guarded) {
+          if (s.keyGuard?.id !== s.selectedIssueId) useStudio.setState({ keyGuard: { id: s.selectedIssueId!, bumped: 0, another: null } });
+          s.bumpKeyGuard();
+          return;
+        }
+        if (!openFinding()?.row) return;
         digitsDown.add(e.code);
         holdDigit();
-        pickPoint(row, Number(digit[1]));
+        pickByKey(Number(digit[1]));
+        return;
+      }
+
+      // 指摘を閉じた後、続けてその設問の短評へ。ボタンの上では、ボタンを押す
+      if (e.key === 'Enter' && !e.repeat && !isAhead() && s.cardQuestionId && !s.pending && !s.selectedIssueId && !s.notesOpen && e.target === document.body) {
+        e.preventDefault();
+        // 解答解説の上に1行だけ出している時は、ここで開く
+        s.openQuestion(s.cardQuestionId);
+        focusField(`comment-body-${s.cardQuestionId}`);
         return;
       }
 
@@ -191,53 +272,22 @@ export function useShortcuts() {
         return;
       }
 
-      // 指摘のカードのボタンにいるときは、字のキーは指摘に使う物だけ
-      const own = ['KeyU', 'KeyH', 'Backspace', 'Delete'].includes(e.code);
-      if (own) {
+      if (e.key === 'Backspace' || e.key === 'Delete') {
         if (!writing || e.repeat) return;
         e.preventDefault();
-        if (e.code === 'KeyU' || e.code === 'KeyH') {
-          if (guarded) s.bumpKeyGuard();
-          else toggleKind(e.code === 'KeyU' ? 'うっかり' : '判読できない');
-        } else s.deleteIssue();
-        return;
-      }
-      if (within(e.target, '[data-finding-form]')) return;
-
-      // 指摘を書いている間は付けない（いまの設問と、書いている指摘を取り違えないため）
-      if (e.code === 'KeyO' || e.code === 'KeyX') {
-        if (e.shiftKey || e.repeat || s.pending || s.selectedIssueId || s.isSnapping || s.mode !== 'annotate') return;
-        if (judgeByKey(e.code === 'KeyO' ? 'full' : 0)) e.preventDefault();
-        return;
-      }
-
-      if (e.key === '?') { e.preventDefault(); s.setModal('help'); return; }
-      // 配列（US / JIS）に左右されないよう、押した字で判定する
-      switch (e.code) {
-        case 'KeyP': s.toggleInk(); break;
-        case 'KeyF': s.setMode(s.mode === 'adjust' ? 'annotate' : 'adjust'); break;
-        case 'KeyJ':
-        case 'KeyK': {
-          s.stepIssue(e.code === 'KeyJ' ? 1 : -1);
-          // 送っていく途中の数字で、保存済みの点が変わらないようにする
-          const id = useStudio.getState().selectedIssueId;
-          if (id) useStudio.setState({ keyGuard: { id, bumped: 0, another: null } });
-          break;
-        }
-        case 'KeyN': {
-          s.stepQuestion(e.shiftKey ? -1 : 1);
-          const id = useStudio.getState().activeQuestionId;
-          if (id) window.dispatchEvent(new CustomEvent(JUMP_TO_QUESTION, { detail: id }));
-          break;
-        }
+        s.deleteIssue();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => digitUp(e.code);
-    const onBlur = () => [...digitsDown].forEach(digitUp);
+    const onBlur = () => { [...digitsDown].forEach(digitUp); dropShortcut(); };
+    connectShortcuts(press);
+    // 近道キーのすぐ後に押した時も、押した順に働かせる
+    window.addEventListener('pointerdown', flushShortcut, true);
     window.addEventListener('keydown', onKey);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
     return () => {
+      window.removeEventListener('pointerdown', flushShortcut, true);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);

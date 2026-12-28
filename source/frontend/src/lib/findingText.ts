@@ -44,12 +44,21 @@ export function splitFinding(kind: IssueKind, raw: string): Partial<IssueText> {
   return { ...own, on_answer: first < 0 ? '' : bare(lines[first]).trim(), rule: '', why: first < 0 ? '' : tidy(lines.slice(first + 1)) };
 }
 
-/** 選んでいる行を囲む・囲むのをやめる。囲めるのは1か所なので、ほかの印は外す */
-export function toggleBox(raw: string, start: number, end: number): { text: string; caret: number } {
-  const lines = raw.split('\n');
+/** 選んでいる範囲の、頭の位置と、行の始まりと終わり。行末の改行しか選ばれていない行は数えない（⌥⇧↑ で選ぶと、前の行の改行が入る） */
+export function pickedLines(raw: string, start: number, end: number): { start: number; from: number; to: number } {
   const lineAt = (pos: number) => raw.slice(0, pos).split('\n').length - 1;
-  const from = lineAt(start);
-  const to = Math.max(from, lineAt(end > start && raw[end - 1] === '\n' ? end - 1 : end));
+  const empty = (at: number) => raw[at] === '\n' || raw[at] === BOX;
+  let [a, b] = [start, end];
+  while (a < b && empty(a)) a += 1;
+  if (a === b) [a, b] = [start, start];      // 字は1つも選んでいない
+  while (b > a && empty(b - 1)) b -= 1;
+  return { start: a, from: lineAt(a), to: lineAt(b) };
+}
+
+/** 選んでいる行を囲む・囲むのをやめる。囲めるのは1か所なので、ほかの印は外す */
+export function toggleBox(raw: string, begin: number, end: number): { text: string; caret: number } {
+  const lines = raw.split('\n');
+  const { start, from, to } = pickedLines(raw, begin, end);
   const boxed = lines.slice(from, to + 1).every((l) => l.includes(BOX));
   const col = bare(raw.slice(raw.lastIndexOf('\n', start - 1) + 1, start)).length;
   const next = lines.map((l, i) => (!boxed && i >= from && i <= to ? BOX : '') + bare(l));

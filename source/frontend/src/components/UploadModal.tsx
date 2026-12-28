@@ -1,4 +1,4 @@
-/** 案件・課題の追加と、答案・解答解説の PDF の取り込み */
+/** 新しい講座・課題を作る所と、答案・解答解説の PDF の取り込み */
 import { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useStudio } from '../store/studioStore';
@@ -9,9 +9,9 @@ import { isHoldingInput } from '../lib/holdingInput';
 import { Box, BoxRow, Button, Dialog, Notice, Segmented, Select } from '../ui';
 
 const TABS = [
-  { value: 'add', label: '答案を追加' },
-  { value: 'assignment', label: '課題を追加' },
-  { value: 'new', label: '新しい案件' },
+  { value: 'add', label: '答案を足す' },
+  { value: 'assignment', label: '課題を足す' },
+  { value: 'new', label: '新しい添削' },
 ] as const;
 
 /** 窓のどこに落としても受け取る（外すと、ブラウザが PDF を開いて画面が消える） */
@@ -54,11 +54,10 @@ function useFileDrop(onFiles: (list: FileList) => void) {
 
 export function UploadModal() {
   const project = useStudio((s) => s.project);
-  const answerId = useStudio((s) => s.answerId);
   const busy = useStudio((s) => s.busy);
   const setModal = useStudio((s) => s.setModal);
   const actions = useStudio.getState();
-  const [tab, setTab] = useState<'add' | 'new' | 'assignment'>(project && answerId ? 'add' : 'new');
+  const [tab, setTab] = useState<'add' | 'new' | 'assignment'>(project?.assignments.length ? 'add' : 'new');
   const [files, setFiles] = useState<File[]>([]);
   const [answerKey, setAnswerKey] = useState<File | null>(null);
   const [draft, setDraft] = useState(emptyDraft);
@@ -87,7 +86,7 @@ export function UploadModal() {
   });
 
   const problem =
-    tab === 'add' ? (!assignmentId ? 'この案件には課題がありません。「課題を追加」を選んでください。' : !files.length && !answerKey ? 'PDF を選んでください。' : null)
+    tab === 'add' ? (!assignmentId ? 'この講座には課題がありません。「課題を足す」を選んでください。' : !files.length && !answerKey ? 'PDF を選んでください。' : null)
     : problemOf(draft);
 
   const submit = async () => {
@@ -108,27 +107,27 @@ export function UploadModal() {
     <>
       {files.map((f, i) => (
         <FileRow key={`${f.name}-${i}`} name={f.name} note={`答案・${(f.size / 1024 / 1024).toFixed(1)}MB`}
-          onRemove={() => setFiles(files.filter((_, j) => j !== i))} />
+          waiting={!!busy} disabled={!!busy} onRemove={() => setFiles(files.filter((_, j) => j !== i))} />
       ))}
-      <AnswerKeyRow file={answerKey} onFiles={addKey} onRemove={() => setAnswerKey(null)}
+      <AnswerKeyRow file={answerKey} waiting={!!busy} disabled={!!busy} onFiles={addKey} onRemove={() => setAnswerKey(null)}
         hint={chosen?.answer_key_pdf ? '登録済み（置くと差し替えます）' : undefined} />
     </>
   );
 
   return (
-    <Dialog title="PDF を取り込む" onClose={close} canClose={() => !isHoldingInput()}
+    <Dialog title={TABS.find((t) => t.value === tab)!.label} onClose={close} canClose={() => !isHoldingInput()}
       footer={<>
         <span role="status" className="t3-small is-lines t3-muted min-w-0 flex-1">{problem ?? ''}</span>
         <Button variant="ghost" onClick={close}>やめる</Button>
         <Button disabled={!!problem || !!busy} onClick={() => void submit()}>
-          {busy ? <><Loader2 aria-hidden className="animate-spin" />{busy}</> : tab === 'add' ? '取り込む' : tab === 'new' ? '案件を作る' : '課題を追加する'}
+          {busy ? <><Loader2 aria-hidden className="animate-spin" />{busy}</> : tab === 'add' ? '足す' : tab === 'new' ? '添削を始める' : '足す'}
         </Button>
       </>}>
       {project && <Segmented tabs label="取り込み方" className="mb-4" options={TABS} value={tab} onChange={setTab} />}
       <PdfSlot label="答案 PDF をここに置く" hint="1ファイルが1人分（A4 縦・40ページ・50MB まで）。押して選ぶこともできます" multiple
         autoFocus={tab === 'add'} over={over} className="is-short" onFiles={addFiles} />
       {fileError && <Notice className="mt-2">{fileError}</Notice>}
-      {tab !== 'add' && !files.length && <p className="t3-small t3-muted mt-2">PDF は後から追加することもできます。</p>}
+      {tab !== 'add' && !files.length && <p className="t3-small t3-muted mt-2">PDF は後から足すこともできます。</p>}
       <div className="mt-6">
         {tab === 'add' ? (
           <Box>

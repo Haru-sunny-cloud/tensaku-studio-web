@@ -1,14 +1,17 @@
-/** 点と設問。紙の右上に浮く。加点・○×の設問は、押すと一覧の下に項目が開き、紙の得点欄と同じボタンで付けられる。
+/** 点と設問。紙の右上に浮く。設問を押すと一覧の下に項目が開き、紙の得点欄と同じボタンで付けられる。
  * どの設問も、押すと短評を書ける。いちばん下の「講評」から、講評と氏名を書く */
 import { useEffect, useRef, type CSSProperties } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { useCurrent, useStudio } from '../store/studioStore';
 import { deductionText, markOf, pointsOf, questionName } from '../lib/labels';
-import { questionPoints, ungradedNote } from '../lib/paperScore';
+import { markedTotal, questionPoints, ungradedNote } from '../lib/paperScore';
+import { JUMP_TO_QUESTION } from '../lib/changedPlace';
+import { useUnmarked } from '../lib/unmarked';
 import { charCount } from '../lib/onAnswer';
 import { joinOverall } from '../lib/overallText';
 import { focusField } from '../lib/focusCheck';
-import { ItemChoices } from './canvas/ScoreControls';
+import { openWhole } from '../store/wholeField';
+import { ItemChoices, RightChoice, isDeducted } from './canvas/ScoreControls';
 import { FillFullMarks, QuestionNotes } from './QuestionNotes';
 import type { Question } from '../types/contract';
 import { Button, CardRow, CardSection, CardTotal, FloatingCard } from '../ui';
@@ -19,9 +22,20 @@ const DOCKED: CSSProperties = {
 };
 
 function Items({ question }: { question: Question }) {
-  const { answer, score } = useCurrent();
+  const { answer, score, key } = useCurrent();
+  const drafts = useStudio((s) => s.unsavedDrafts[key]);
   const selectIssue = useStudio((s) => s.selectIssue);
   if (!answer) return null;
+  if (question.method === '減点') {
+    // 指摘・白紙の設問は、点がもう決まっている
+    if (isDeducted(question, answer, drafts)) return null;
+    return (
+      <div style={{ padding: '0 10px 8px' }}>
+        <div className="t3-item-row"><span>正しい<span className="t3-num" style={{ color: 'var(--t3-muted)' }}>　{question.max_points}点</span></span>
+          <span className="t3-item-cells"><RightChoice question={question} /></span></div>
+      </div>
+    );
+  }
   return (
     <div style={{ padding: '0 10px 8px' }}>
       {question.items.map((item) => {
@@ -66,28 +80,34 @@ export function FloatingScoreCard({ docked = false, listOpen = false, onToggleLi
   const open = useStudio((s) => s.cardQuestionId);
   const overall = useStudio((s) => s.overallDrafts[key]);
   const info = useStudio((s) => s.answerDrafts[key]);
+  const unmarked = useUnmarked();
   // 低い列では一覧を送って見るので、開いた設問の行を見える所へ寄せる
   const row = useRef<HTMLButtonElement>(null);
   useEffect(() => { row.current?.scrollIntoView({ block: 'nearest' }); }, [open, listOpen]);
   if (!answer || !assignment) return null;
 
+  const folds = docked && !!onToggleList;
+  /** 解答解説の上では、書いている間その設問の行だけを残し、解答解説を押し下げない。もう一度押すと一覧へ戻る */
+  const only = folds && listOpen && open;
   const press = (id: string) => {
-    useStudio.getState().openQuestion(open === id ? null : id);
+    // 押した設問は必ず開く。1行だけにしている時に、その行を押したら一覧へ戻る
+    useStudio.getState().openQuestion(only ? null : id);
     useStudio.getState().setActiveQuestion(id);
     window.dispatchEvent(new CustomEvent(JUMP_TO_QUESTION, { detail: id }));
   };
 
-  const total = { score: score?.total ?? 0, max: score?.max_points ?? assignment.max_points, note: ungradedNote(score, assignment.questions) };
+  const total = { score: markedTotal(score, unmarked), max: score?.max_points ?? assignment.max_points, note: ungradedNote(score, assignment.questions, unmarked) };
   const written = charCount(joinOverall(overall ?? answer.overall));
   const named = !!(info?.student ?? answer.student).name.trim();
-  const folds = docked && !!onToggleList;
-  /** 解答解説の上では、書いている間その設問の行だけを残し、解答解説を押し下げない。もう一度押すと一覧へ戻る */
-  const only = folds && listOpen && open;
   /** 開いた設問の中身。一覧の途中に挟むと下の行がずれて押し間違えるので、一覧の下に出す */
   const opened = (!folds || listOpen) ? assignment.questions.find((q) => q.id === open) : undefined;
 
   return (
-    <FloatingCard aria-label="点と設問" style={docked ? DOCKED : undefined} pinned={(!folds || listOpen) && !only ? (
+    <FloatingCard aria-label="点と設問" style={docked ? DOCKED : undefined} head={
+      <CardSection>
+        {folds ? <TotalToggle {...total} open={listOpen && !only} onClick={only ? () => useStudio.getState().openQuestion(null) : onToggleList} /> : <CardTotal {...total} />}
+      </CardSection>
+    } pinned={(!folds || listOpen) && !only ? (
       <CardSection>
         <CardRow label="講評・氏名" value={!named && written ? '氏名がまだ' : written ? `${written}字` : 'まだ'}
           onClick={() => { useStudio.getState().openNotes(true); focusField(named || !written ? 'overall-text' : 'student-name'); }} />
@@ -97,21 +117,23 @@ export function FloatingScoreCard({ docked = false, listOpen = false, onToggleLi
         {!only && (
           <div className="t3-card-row mt-1 px-[18px]!">
             <span className="t3-card-row-label text-(--t3-ink)">{questionName(opened, opened.id)}</span>
-            <span className="t3-card-row-value">{questionPoints(score, opened)}</span>
+            <span className="t3-card-row-value">{unmarked.has(opened.id) ? 'まだ' : questionPoints(score, opened)}</span>
           </div>
         )}
-        {opened.method !== '減点' && <div className="px-2"><Items question={opened} /></div>}
-        <div className="px-2"><QuestionNotes question={opened} /></div>
+        <div className="px-2"><Items question={opened} /></div>
+        <Button size="small" className="mx-4.5 mb-2 self-start" style={{ fontSize: 12 }} onClick={() => openWhole(answer, key, opened.id)}>答案全体への指摘</Button>
+        <div className="px-2"><QuestionNotes key={opened.id} question={opened} /></div>
       </>
     )}>
-      <CardSection>
-        {folds ? <TotalToggle {...total} open={listOpen && !only} onClick={only ? () => useStudio.getState().openQuestion(null) : onToggleList} /> : <CardTotal {...total} />}
-      </CardSection>
       {(!folds || listOpen) && <CardSection heading={only ? undefined : '設問'}>
         {assignment.questions.filter((q) => !only || q.id === open).map((q) => {
           return (
-            <CardRow key={q.id} ref={open === q.id ? row : undefined} label={questionName(q, q.id)} value={questionPoints(score, q)}
-              on={open === q.id} aria-current={active === q.id || undefined} onClick={() => press(q.id)} />
+            <CardRow key={q.id} ref={open === q.id ? row : undefined} label={questionName(q, q.id)} value={unmarked.has(q.id) ? 'まだ' : questionPoints(score, q)}
+              on={open === q.id} aria-current={active === q.id || undefined} onClick={(e) => {
+                // マウスで押した後は手を離し、続けて Enter で短評へ移れるようにする
+                if (e.detail) e.currentTarget.blur();
+                press(q.id);
+              }} />
           );
         })}
         {!only && <FillFullMarks className="mx-2.5 mt-1.5" />}
@@ -120,7 +142,5 @@ export function FloatingScoreCard({ docked = false, listOpen = false, onToggleLi
   );
 }
 
-/** 同じ設問をもう一度押しても紙が動くよう、出来事として知らせる（受けるのは AnswerCanvas） */
-export const JUMP_TO_QUESTION = 'tensaku:jump-to-question';
 /** 手書きの欄を大きく出す・戻す（Z）。受けるのは AnswerCanvas */
 export const ZOOM_WRITING = 'tensaku:zoom-writing';

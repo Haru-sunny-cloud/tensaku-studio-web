@@ -11,7 +11,7 @@ vi.mock('../src/api/client', async (original) => {
 });
 vi.mock('../src/api/events', () => ({ probeServer: vi.fn(async () => true), whenServerUp: vi.fn(async () => undefined) }));
 
-import { api } from '../src/api/client';
+import { api, ApiRequestError } from '../src/api/client';
 import { useStudio } from '../src/store/studioStore';
 import { rememberSection } from '../src/lib/sectionMemory';
 import { chooseRow, pointOf } from '../src/components/inspector/ScoreButtons';
@@ -35,7 +35,7 @@ const SECTIONS = [{ id: 's1', name: '文構造', max_points: 2 }, { id: 's2', na
 function seed(fields: object[]) {
   const answer = {
     id: 'a1', assignment_id: 'as1', revision: 1, page_count: 1, layout_status: 'confirmed', status: 'in_progress',
-    fields, issues: [], comments: [], judgements: [], overall: null, source_name: '答案01.pdf',
+    fields, issues: [], comments: [], judgements: [], correct: [], overall: null, source_name: '答案01.pdf',
   };
   const project = {
     id: 'p1', name: '作り話', answers: [answer],
@@ -231,5 +231,84 @@ describe('左の一覧', () => {
     studio().pairSidebar(false);
     expect(studio().sidebarOpen).toBe(true);
     vi.unstubAllGlobals();
+  });
+});
+
+describe('解答解説を設問の所へ動かす合図', () => {
+  it('設問が替わった時だけ進む。同じ設問の間は、人がめくった所に居る', () => {
+    seed([field('f1', '1', '文', 0.1), field('f2', '2', '文', 0.3)]);
+    const turn = () => studio().questionTurn;
+    let last = turn();
+    const moved = (act: () => void) => { act(); const now = turn(); const yes = now > last; last = now; return yes; };
+    studio().setActiveQuestion('1');
+    last = turn();
+    expect(moved(() => studio().setActiveQuestion('2'))).toBe(true);
+    expect(moved(() => studio().setActiveQuestion('2'))).toBe(false);
+    expect(moved(() => studio().setActiveQuestion('2', false))).toBe(false);
+    expect(moved(() => useStudio.setState({ activeQuestionId: '1' }))).toBe(true);
+    expect(moved(() => studio().setText({ why: '文' }))).toBe(false);
+  });
+});
+
+describe('設定の保存', () => {
+  it('開いている答案の「直す所」と紙の赤入れを、すぐ取り直す', async () => {
+    seed([field('f1', '1', '文', 0.1)]);
+    const asked = vi.fn(async () => undefined);
+    const { requestBuild, refreshAnswer } = studio();
+    useStudio.setState({ requestBuild: asked, refreshAnswer: asked });
+    server.putSettings = vi.fn(async (x: unknown) => x) as never;
+    server.health = vi.fn(async () => null) as never;
+    await studio().saveSettings({ grader_surname: '山田' } as never);
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledTimes(2));
+    useStudio.setState({ requestBuild, refreshAnswer });
+  });
+});
+
+describe('新しい案件', () => {
+  const pdf = (name: string) => new File(['x'], name);
+  const body = { name: '見本 第1回', assignments: [] };
+
+  it('読めない PDF があれば、案件を作る前に止め、どのファイルかを言う', async () => {
+    server.checkPdf = vi.fn(async () => { throw new ApiRequestError(422, { code: 'PDF_INVALID', message: 'PDF として読めません。', fix: '確かめてください。', where: null, current_revision: null }); }) as never;
+    server.createProject = vi.fn() as never;
+    expect(await studio().createProject(body, [pdf('乙.pdf')])).toBe(false);
+    expect(server.createProject).not.toHaveBeenCalled();
+    expect(studio().toasts.at(-1)?.message).toContain('乙.pdf');
+  });
+
+  it('答案を渡せなかった時は、空の案件を消す。答案が入っていれば消さない', async () => {
+    server.checkPdf = vi.fn(async () => undefined) as never;
+    server.createProject = vi.fn(async () => ({ id: 'p9', assignments: [{ id: 'as9' }], answers: [] })) as never;
+    server.uploadAnswers = vi.fn(async () => { throw new Error('失敗'); }) as never;
+    server.deleteProject = vi.fn(async () => undefined) as never;
+    server.getProject = vi.fn(async () => ({ id: 'p9', answers: [] })) as never;
+    expect(await studio().createProject(body, [pdf('甲.pdf')])).toBe(false);
+    expect(server.deleteProject).toHaveBeenCalledWith('p9');
+    server.getProject = vi.fn(async () => ({ id: 'p9', answers: [{ id: 'a1' }] })) as never;
+    await studio().createProject(body, [pdf('甲.pdf')]);
+    expect(server.deleteProject).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('下線の端を動かす', () => {
+  it('保存した形が届くまで終わらない（紙は、動かした形のまま待てる）', async () => {
+    seed([field('f1', '1', '文', 0.1)]);
+    const span = (x1: number) => ({ line: 0, x0: 0.2, x1, underline_offset: null, chars: null, manual: false });
+    const target = (x1: number) => ({ field_id: 'f1', type: 'spans', mark: 'underline', spans: [span(x1)], text: '', text_source: null });
+    const now = env();
+    useStudio.setState({ envelopes: { [KEY]: { ...now, answer: { ...now.answer, issues: [{ id: 'i1', question_id: '1', target: target(0.6) }] } } } } as never);
+    server.snapAdjust = vi.fn(async () => ({ target: target(0.5) })) as never;
+    let arrive = () => {};
+    server.patchIssue.mockImplementation((_p, _a, _r, _id, body) => new Promise((done) => {
+      arrive = () => done(bumped((a) => ({ issues: (a.issues as object[]).map((i) => ({ ...i, ...body })) })));
+    }));
+    let over = false;
+    const moving = studio().adjustTarget('i1', target(0.5) as never, true).then(() => { over = true; });
+    await vi.waitFor(() => expect(server.patchIssue).toHaveBeenCalledTimes(1));
+    await tick();
+    expect(over).toBe(false);
+    arrive();
+    await moving;
+    expect(env().answer.issues[0].target.spans[0].x1).toBe(0.5);
   });
 });

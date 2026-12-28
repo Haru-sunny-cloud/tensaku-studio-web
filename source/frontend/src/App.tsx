@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { Check, CircleAlert, TriangleAlert } from 'lucide-react';
 import { subscribeEvents, watchServer } from './api/events';
 import { SIZE, isReferenceOpen, keyOf, useStudio } from './store/studioStore';
@@ -68,7 +68,10 @@ function handleEvent(event: StudioEvent) {
     if (local !== undefined && event.revision > local && s.inflight === 0) void s.refreshAnswer(event.answer_id);
   } else if (event.type === 'job.updated') {
     const { job } = event;
+    if (job.status === 'running' && job.progress > 0) useStudio.setState({ layoutShare: { ...s.layoutShare, [job.answer_id]: job.progress } });
     if (job.status === 'succeeded' || job.status === 'failed') {
+      const { [job.answer_id]: _, ...layoutShare } = s.layoutShare;
+      useStudio.setState({ layoutShare });
       void s.refreshAnswer(job.answer_id);
       if (job.answer_id === s.answerId) useStudio.setState({ units: {} });
       if (job.status === 'failed' && job.error) s.toast({ tone: 'stop', message: job.error.message, detail: job.error.fix });
@@ -83,7 +86,12 @@ function handleEvent(event: StudioEvent) {
 /** サーバーが止まっている間は、一番上に出し続ける。設定などの窓より手前に置く */
 function ServerBar() {
   const connection = useStudio((s) => s.connection);
-  if (connection === 'online') return null;
+  const booted = useStudio((s) => s.booted);
+  // 開いている途中は、まだ保存する物がない。切れたと見せていなければ、戻ったとも言わない
+  const told = useRef(false);
+  if (connection === 'online') told.current = false;
+  else if (booted && connection === 'offline') told.current = true;
+  if (connection === 'online' || !told.current) return null;
   const restored = connection === 'restored';
   const Icon = restored ? Check : TriangleAlert;
   return (
@@ -208,7 +216,7 @@ export default function App() {
         {sidebarOpen && narrow && (
           <div className="absolute inset-0 z-30 flex">
             <div className="h-full border-r border-(--t3-line)" style={{ width: SIZE.left.reset }}><LeftSidebar /></div>
-            <button type="button" aria-label="一覧をしまう" tabIndex={-1} className="t3-scrim flex-1" onClick={() => toggleSidebar(false)} />
+            <button type="button" aria-label="一覧を閉じる" tabIndex={-1} className="t3-scrim flex-1" onClick={() => toggleSidebar(false)} />
           </div>
         )}
 
@@ -223,7 +231,7 @@ export default function App() {
                     <>
                       <ResizeHandle axis="x" direction={-1} label="解答解説の幅" value={panes.key} min={panes.min} max={panes.max} reset={panes.half}
                         onChange={(v) => setLayout({ referenceShare: v === panes.half ? 0.5 : v / panes.both })} />
-                      <aside aria-label="解答解説" className="flex shrink-0 flex-col" style={{ width: panes.key }}>
+                      <aside aria-label="解答解説" className="t3-key-pane relative flex shrink-0 flex-col" style={{ width: panes.key }}>
                         {overlay && <TotalStrip />}
                         <div className="min-h-0 flex-1"><ReferencePane over={overlay} card={overlay && <WorkCard rest={false} />} /></div>
                       </aside>
