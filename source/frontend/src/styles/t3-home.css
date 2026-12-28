@@ -1,0 +1,51 @@
+/* ホーム・課題を作る画面・設問を直す窓・答案を足す窓だけの見た目。値は見本.html の home() と .col .h .box .bx .drop から写す */
+
+/* ---- 列（幅640）と下の帯（高さ56） ---- */
+.t3-home-scroll { flex: 1; min-height: 0; scrollbar-gutter: stable both-edges; }
+.t3-home-col { width: 640px; max-width: calc(100% - 48px); margin: 0 auto; padding: 56px 0 24px; }
+.t3-home-start { padding-top: 12vh; }
+.t3-home-start > .t3-title { padding-left: 0; }
+.t3-home-foot {
+  display: flex; flex: none; justify-content: center; height: 56px;
+  border-top: 1px solid var(--t3-line); background: var(--t3-bg);
+}
+.t3-home-foot > div { display: flex; align-items: center; justify-content: flex-end; gap: 8px; width: 640px; max-width: calc(100% - 48px); }
+
+/* 節の題の右に、弱い字を置く */
+.t3-title.is-split { display: flex; padding-top: 32px; }
+.t3-title.is-split > span:first-child { flex: 1; }
+.t3-title.is-split > span + span { font-size: 12px; font-weight: 400; }
+
+/* ---- PDFを置く所 ---- */
+.t3-drop > .t3-box-title { margin-top: 4px; }
+.t3-drop.is-short { height: 120px; }
+.t3-drop:disabled { opacity: .4; pointer-events: none; }
+.t3-box-row.is-over { background: var(--t3-hover); }
+.t3-box-row.is-over:first-child { border-radius: 12px 12px 0 0; }
+.t3-box-row.is-over:last-child { border-radius: 0 0 12px 12px; }
+.t3-box-row.is-over:only-child { border-radius: 12px; }
+
+/* ---- 設問。1問を1つにまとめ、間にだけ線を引く ---- */
+.t3-question + .t3-question, .t3-question + .t3-box-row { border-top: 1px solid color-mix(in srgb, var(--t3-line) 60%, transparent); }
+.t3-question-key { flex: none; width: 80px; color: var(--t3-muted); font-size: 12px; line-height: 16px; }
+.t3-box-row.is-last { flex-wrap: wrap; gap: 4px 8px; padding: 8px 16px 8px 5px; }
+
+/* 欄の幅。.t3-field の 100% より後に効かせる */
+.t3-field.is-id, .t3-field.is-round { flex: none; width: 80px; }
+.t3-field.is-points { flex: none; width: 64px; }
+.t3-field.is-count { flex: none; width: 56px; height: 28px; }
+.t3-select.is-method { flex: none; width: 112px; }
+
+/* ---- 続きから。やわらかい面のカードを2列に並べ、下に紙の頭を見せる ---- */
+.t3-resumes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.t3-resume {
+  display: flex; flex-direction: column; gap: 2px; height: 208px; overflow: hidden; padding: 16px 16px 0;
+  border: 0; border-radius: 16px; background: var(--t3-hover); color: var(--t3-ink); font: 400 14px/20px var(--t3-font);
+  text-align: left; cursor: pointer; transition: background-color .15s;
+}
+.t3-resume:hover { background: var(--t3-press); }
+.t3-resume:focus-visible { outline: 0; box-shadow: inset 0 0 0 2px var(--t3-blue); }
+.t3-resume-page { flex: 1; min-height: 0; margin: 14px 12px 0; overflow: hidden; border-radius: 6px 6px 0 0; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .06), 0 4px 12px rgb(0 0 0 / .06); }
+.t3-resume-page > img { display: block; width: 100%; }
+@media (prefers-reduced-motion: reduce) { .t3-resume { transition: none; } }
+:root[data-theme="dark"] .t3-resume-page { filter: brightness(.92); }

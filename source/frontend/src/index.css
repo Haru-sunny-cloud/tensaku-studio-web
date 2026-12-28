@@ -1,0 +1,105 @@
+@import "tailwindcss";
+
+/* dark: は OS ではなく、画面で選んだテーマに従う */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* 重ね描き用の字体（組版と同じ物をサーバーから受け取る。外へは通信しない） */
+@font-face {
+  font-family: "Tensaku Zen Maru";
+  src: url("/api/v1/assets/ZenMaruGothic-Medium.ttf") format("truetype");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Tensaku Inter";
+  src: url("/api/v1/assets/Inter-Medium.ttf") format("truetype");
+  font-display: swap;
+  unicode-range: U+0250-02FF;
+}
+
+@font-face {
+  font-family: "Tensaku Noto";
+  src: url("/api/v1/assets/NotoSansJP-Medium-%E8%B6%B3%E3%81%97%E3%81%9F%E5%AD%97.ttf") format("truetype");
+  font-display: swap;
+}
+
+/* 画面の色と部品は styles/t3.css にある。ここは土台と、紙の上の物だけ */
+:root {
+  color-scheme: light;
+
+  /* 紙（明暗で変えない）。赤は紙の上の赤入れだけ */
+  --paper: #ffffff;
+  --paper-line: #e4e4e7;
+  --paper-ink: #0d0d0d;
+  --paper-red: #db1a1a;
+  --paper-select: #1b4ed8;               /* なぞった語の薄い色と、範囲を変える両端の丸 */
+  --paper-gray: #a1a1a1;                 /* 設問の枠の細い線 */
+  --paper-muted: #62626c;
+  --paper-warn: #bb4d00;
+}
+:root[data-theme="dark"] { color-scheme: dark; }
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--t3-bg);
+    color: var(--t3-ink);
+    font: 400 14px/20px var(--t3-font);
+    font-synthesis: none;
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible { outline: 2px solid var(--t3-blue); outline-offset: 1px; }
+  ::selection { background: var(--t3-selection); }
+  b, strong { font-weight: 600; }
+  .lucide { stroke-width: 1.75; }
+  button:not(:disabled), summary { cursor: pointer; }
+}
+
+@layer components {
+  /* ---- 紙 ---- */
+  .paper { background: var(--paper); color: var(--paper-ink); box-shadow: 0 0 0 1px var(--paper-line); }
+  .paper :focus-visible { outline-color: var(--paper-select); }
+
+  .paper-line { fill: none; stroke: var(--paper-red); stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+  .paper-hit { fill: none; stroke: transparent; stroke-width: 11; pointer-events: stroke; cursor: pointer; }
+  .paper-text {
+    fill: var(--paper-red); font-family: "Tensaku Inter", "Tensaku Zen Maru", "Hiragino Maru Gothic ProN", sans-serif;
+    font-size: 9px; paint-order: stroke; stroke: rgb(255 255 255 / .92); stroke-width: 2.4px; stroke-linejoin: round;
+    cursor: pointer; user-select: none;
+  }
+  /* 返却PDFと同じ赤入れ。書き直している文だけ、次の組版が届くまで薄くする */
+  .paper-ink text { white-space: pre; user-select: none; pointer-events: none; }
+  .paper-ink .is-old { opacity: .3; }
+  .paper-ink rect { fill: transparent; cursor: pointer; }
+  .paper-ink rect.is-movable { cursor: grab; }
+  .paper-ink rect.is-movable:hover { fill: rgb(24 24 27 / .05); }
+  .paper-ink rect.is-held { cursor: grabbing; fill: rgb(24 24 27 / .07); }
+  .paper-ink rect.is-on { fill: color-mix(in srgb, var(--paper-select) 9%, transparent); }
+  .paper-label { font-variant-numeric: tabular-nums; }
+  .paper-selection { fill: color-mix(in srgb, var(--paper-select) 14%, transparent); pointer-events: none; }
+  .draw-line { stroke-dasharray: 1; animation: draw .15s ease-out; }
+  .draft-line { stroke-dasharray: 3 2.4; stroke-linecap: butt; }
+
+  .word-lit { fill: color-mix(in srgb, var(--paper-select) 26%, transparent); pointer-events: none; }
+  .word-hover { fill: color-mix(in srgb, var(--paper-select) 14%, transparent); pointer-events: none; }
+  .drag-rect { fill: rgb(24 24 27 / .05); stroke: var(--paper-muted); stroke-width: .8; stroke-dasharray: 3 2; pointer-events: none; }
+  /* 設問の枠は灰色の細い線。青は、なぞった語の薄い色と両端の丸だけ */
+  .paper-field-hint { fill: none; stroke: var(--paper-gray); stroke-width: .7; rx: 3; pointer-events: none; }
+  .paper-handle { cursor: ew-resize; }
+  .handle-dot { fill: #fff; stroke: var(--paper-select); stroke-width: 1.6; }
+  .paper-handle:focus { outline: none; }
+  .paper-handle:focus .handle-dot { fill: var(--paper-select); }
+
+  .paper-field-box { fill: rgb(24 24 27 / .03); stroke: var(--paper-muted); stroke-width: .9; stroke-dasharray: 4 2; cursor: move; }
+  .paper-field-box.is-unconfirmed { fill: color-mix(in srgb, var(--paper-warn) 6%, transparent); stroke: var(--paper-warn); }
+  .paper-field-box.is-selected { fill: rgb(24 24 27 / .08); stroke: var(--paper-ink); stroke-width: 1.6; stroke-dasharray: none; }
+  .paper-field-label { fill: var(--paper-muted); font-size: 7.5px; paint-order: stroke; stroke: #fff; stroke-width: 2px; pointer-events: none; }
+  .paper-field-handle { fill: #fff; stroke: var(--paper-ink); stroke-width: 1.2; }
+
+}
+
+@keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

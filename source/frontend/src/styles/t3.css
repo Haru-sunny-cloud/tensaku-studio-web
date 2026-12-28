@@ -1,0 +1,420 @@
+/*
+ * 新しいデザインの値と部品（正本: デザイン見本/見本.html、デザイン指示.md 2〜4章）
+ * - 名前はすべて t3- で始める。前の画面（index.css）には影響させない。
+ * - @layer に入れない。index.css の @layer より必ず強くなる（.lucide の線の太さなど）。
+ * - 暗い画面は、今のアプリと同じ data-theme="dark" で切り替える。
+ */
+
+:root {
+  --t3-font: "Gen Interface JP", "Hiragino Sans", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+
+  /* 面 */
+  --t3-bg: #fcfcfc;
+  --t3-sidebar: #fafafa;
+  --t3-float: #fff;                              /* 浮くカード・メニュー */
+  --t3-hover: #f4f4f5;                           /* 乗せた・押した面 */
+  --t3-field: #fcfcfc;                           /* 入力欄・点のボタン */
+  --t3-control: #fff;                            /* ボタン */
+  --t3-press: rgb(212 212 216 / .64);            /* 選んだ点 */
+  --t3-seg: rgb(212 212 216 / .4);               /* 切り替えの外枠 */
+  --t3-seg-on: #fcfcfc;
+  --t3-row-on: #fff;                             /* 左の一覧で選んだ行 */
+  --t3-row-hover: #fcfcfc;
+
+  /* 字 */
+  --t3-ink: #18181b;
+  --t3-muted: #71717b;
+  --t3-muted-on-gray: #62626c;                   /* 灰色の面の上 */
+  --t3-muted-on-float-hover: #62626c;            /* 浮く面の、乗せた行の上 */
+  --t3-warn: #bb4d00;
+
+  /* 線 */
+  --t3-line: #e4e4e7;
+  --t3-input-line: #d4d4d8;
+
+  /* 青 */
+  --t3-blue: #1b4ed8;
+  --t3-on-blue: #fff;
+
+  /* 影 */
+  --t3-edge: 0 1px 2px rgb(0 0 0 / .05), inset 0 -1px 0 rgb(0 0 0 / .04);
+  --t3-edge-blue: inset 0 1px 0 rgb(255 255 255 / .16), 0 1px 2px rgb(27 78 216 / .24);
+  --t3-shadow-menu: 0 16px 40px -18px rgb(0 0 0 / .55);
+  --t3-shadow-dialog: 0 24px 64px -24px rgb(0 0 0 / .65);
+
+  --t3-thumb: #d9d9d9;
+  --t3-selection: rgb(27 78 216 / .18);
+  --t3-time: .15s;
+
+}
+
+:root[data-theme="dark"] {
+  --t3-bg: #000;
+  --t3-sidebar: #000;
+  --t3-float: #111;
+  --t3-hover: rgb(255 255 255 / .06);
+  --t3-field: rgb(255 255 255 / .035);
+  --t3-control: rgb(255 255 255 / .035);
+  --t3-press: rgb(255 255 255 / .16);
+  --t3-seg: rgb(255 255 255 / .05);
+  --t3-seg-on: rgb(255 255 255 / .1);
+  --t3-row-on: rgb(255 255 255 / .07);
+  --t3-row-hover: rgb(255 255 255 / .05);
+
+  --t3-ink: #f5f5f5;
+  --t3-muted: #a1a1a1;
+  --t3-muted-on-gray: #a1a1a1;
+  --t3-muted-on-float-hover: #b0b0b0;            /* 見本は #a1a1a1。白い紙が透けると比が 3.8 になるので明るくする */
+  --t3-warn: #ffb900;
+
+  --t3-line: rgb(255 255 255 / .08);
+  --t3-input-line: rgb(255 255 255 / .11);
+
+  --t3-blue: #346bf1;
+
+  --t3-edge: inset 0 1px 0 rgb(255 255 255 / .06);
+  --t3-thumb: rgb(255 255 255 / .3);
+}
+
+/* ---- 字の土台。画面の一番外に .t3 を付ける。部品は .t3 の外（body 直下など）でも同じ見た目になる ---- */
+:where(.t3, .t3-btn, .t3-icon-btn, .t3-point, .t3-seg, .t3-field, .t3-select, .t3-card, .t3-menu, .t3-pdfbar, .t3-toast) {
+  box-sizing: border-box;
+  color: var(--t3-ink);
+  font: 400 14px/20px var(--t3-font);
+  font-synthesis: none;
+  font-feature-settings: normal;                 /* palt は使わない */
+  letter-spacing: 0;
+  -webkit-font-smoothing: antialiased;
+}
+.t3 { background: var(--t3-bg); }
+.t3 ::selection, .t3-field::selection { background: var(--t3-selection); }
+.t3-num { font-variant-numeric: tabular-nums; }
+.t3-scroll { overflow: auto; scrollbar-width: thin; scrollbar-color: var(--t3-thumb) transparent; }
+
+/* 浮く面（カード・メニュー・知らせ） */
+.t3-glass {
+  border: 1px solid color-mix(in srgb, var(--t3-ink) 10%, transparent);
+  background: color-mix(in srgb, var(--t3-float) 84%, transparent);
+  backdrop-filter: blur(12px) saturate(1.14);
+}
+
+/* 絵: 16 は線 1.75。PDFの帯の 14 は線 2（下で上書き） */
+:where(.t3-btn, .t3-icon-btn, .t3-select, .t3-card, .t3-menu, .t3-pdfbar, .t3-toast) svg {
+  width: 16px; height: 16px; flex: none; stroke-width: 1.75;
+}
+
+/* ---- ボタン ---- */
+.t3-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 32px; padding: 0 12px;
+  border: 1px solid var(--t3-input-line); border-radius: 8px;
+  background: var(--t3-control); box-shadow: var(--t3-edge);
+  font-weight: 500; white-space: nowrap; cursor: pointer;
+  transition: scale var(--t3-time);
+}
+.t3-btn:hover { background: var(--t3-hover); }
+.t3-btn:active { scale: .97; }
+.t3-btn.is-small { height: 28px; padding: 0 10px; }
+.t3-btn.is-primary { border-color: var(--t3-blue); background: var(--t3-blue); color: var(--t3-on-blue); box-shadow: var(--t3-edge-blue); }
+.t3-btn.is-ghost { border-color: transparent; background: none; box-shadow: none; color: var(--t3-muted); }
+.t3-btn.is-ghost:hover { background: var(--t3-hover); color: var(--t3-ink); }
+
+/* ---- 絵のボタン ---- */
+.t3-icon-btn {
+  display: grid; place-items: center; flex: none;
+  width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px;
+  background: none; color: var(--t3-muted); cursor: pointer;
+  transition: background var(--t3-time), color var(--t3-time);
+}
+.t3-icon-btn:hover, .t3-icon-btn.is-on { background: var(--t3-hover); color: var(--t3-ink); }
+.t3-icon-btn svg { pointer-events: none; }
+
+/* ---- 点のボタン ---- */
+.t3-point {
+  height: 28px; min-width: 31px; padding: 0 5px;
+  border: 1px solid var(--t3-line); border-radius: 8px;
+  background: var(--t3-field);
+  text-align: center; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.t3-point.is-none { padding: 0 10px; color: var(--t3-muted-on-gray); }
+.t3-point:hover { background: var(--t3-hover); }
+/* 2px の枠＝線 1px ＋ 内側 1px。大きさは変わらない */
+.t3-point.is-on { border-color: var(--t3-ink); background: var(--t3-press); box-shadow: inset 0 0 0 1px var(--t3-ink); font-weight: 600; }
+
+/* ---- 切り替え ---- */
+.t3-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--t3-seg); }
+.t3-seg > button {
+  height: 24px; padding: 0 10px; border: 0; border-radius: 6px; background: none;
+  color: var(--t3-muted-on-gray); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer;
+}
+.t3-seg > button.is-on { background: var(--t3-seg-on); color: var(--t3-ink); box-shadow: 0 1px 2px rgb(0 0 0 / .1); }
+
+/* ---- 入力欄・長い文の欄・選ぶ欄 ---- */
+.t3-field, .t3-select {
+  height: 32px; padding: 0 11px;
+  border: 1px solid var(--t3-input-line); border-radius: 8px;
+  background: var(--t3-field); box-shadow: var(--t3-edge);
+}
+.t3-field { display: block; width: 100%; outline: 0; }
+.t3-field::placeholder { color: var(--t3-muted); opacity: 1; }
+.t3-field.is-area {
+  height: auto; min-height: 70px; max-height: 180px; padding: 5px 11px;
+  resize: none; field-sizing: content;
+  scrollbar-width: thin; scrollbar-color: var(--t3-thumb) transparent;
+}
+.t3-field.is-area.is-line { min-height: 32px; }
+/* 指摘の文。四角で囲む行は、後ろに重ねた同じ字組みで見せる */
+.t3-writing { position: relative; }
+.t3-writing > .t3-field.is-area { min-height: 116px; max-height: 320px; line-height: 20px; white-space: pre-wrap; overflow-wrap: break-word; }
+.t3-writing-back {
+  position: absolute; inset: 1px; z-index: 1; overflow: hidden; padding: 5px 11px; pointer-events: none;
+  color: transparent; line-height: 20px; white-space: pre-wrap; overflow-wrap: break-word;
+}
+.t3-writing-back > .is-boxed { margin: 0 -5px; padding: 0 5px; box-shadow: -1px 0 var(--t3-muted), 1px 0 var(--t3-muted); }
+.t3-writing-back > .is-first { background: linear-gradient(var(--t3-muted) 0 0) top / 100% 1px no-repeat; }
+.t3-writing-back > .is-last { background: linear-gradient(var(--t3-muted) 0 0) bottom / 100% 1px no-repeat; }
+.t3-writing-back > .is-first.is-last { background: linear-gradient(var(--t3-muted) 0 0) top / 100% 1px no-repeat, linear-gradient(var(--t3-muted) 0 0) bottom / 100% 1px no-repeat; }
+.t3-select { display: inline-flex; align-items: center; justify-content: space-between; gap: 6px; text-align: left; cursor: pointer; }
+.t3-select > span { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+.t3-select > svg { width: 14px; height: 14px; opacity: .7; }
+
+/* ---- 右上に浮くカード。親は position: relative。上の 52 = PDFの帯 40 ＋ 紙の上の余白 12 ---- */
+.t3-card {
+  position: absolute; top: 52px; right: 12px; z-index: 6;
+  display: flex; flex-direction: column;
+  width: 280px; max-height: calc(100% - 64px); border-radius: 16px;
+}
+.t3-card-pinned { flex: none; border-top: 1px solid color-mix(in srgb, var(--t3-line) 65%, transparent); }
+.t3-card-below { flex: none; max-height: 55%; border-top: 1px solid color-mix(in srgb, var(--t3-line) 65%, transparent); }
+.t3-card-section { padding: 8px 8px 10px; }
+.t3-card-section + .t3-card-section { border-top: 1px solid color-mix(in srgb, var(--t3-line) 65%, transparent); }
+.t3-card-heading {
+  display: flex; align-items: center; justify-content: space-between; height: 28px; padding: 0 10px;
+  color: var(--t3-muted); font-size: 11px; line-height: 16px; font-weight: 500;
+}
+.t3-card-row {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px;
+  border: 0; border-radius: 8px; background: none;
+  color: color-mix(in srgb, var(--t3-ink) 82%, var(--t3-float));
+  font-size: 13px; font-weight: 500; text-align: left;
+}
+.t3-card-row svg { color: var(--t3-muted); }
+button.t3-card-row { cursor: pointer; }
+button.t3-card-row:hover, .t3-card-row.is-on { background: color-mix(in srgb, var(--t3-ink) 4%, transparent); }
+.t3-card-row-label { flex: 1; overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+.t3-card-row-value { color: var(--t3-muted); font-size: 12px; line-height: 16px; font-weight: 400; font-variant-numeric: tabular-nums; }
+button.t3-card-row:hover .t3-card-row-value, .t3-card-row.is-on .t3-card-row-value { color: var(--t3-muted-on-float-hover); }
+.t3-card-total { flex: none; }
+.t3-card-row:has(> .t3-card-track) > .t3-card-row-label { min-width: 28px; }
+.t3-card-track { flex: 0 1 96px; min-width: 24px; height: 4px; overflow: hidden; border-radius: 9px; background: var(--t3-input-line); }
+.t3-card-track > span { display: block; height: 100%; background: var(--t3-muted); }
+.t3-card-total { color: var(--t3-ink); font-size: 14px; line-height: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.t3-card-total > span { color: var(--t3-muted); font-size: 12px; font-weight: 400; }
+.t3-card-footer {
+  display: flex; align-items: center; gap: 6px; flex: none; height: 36px; margin-top: 4px; padding: 0 8px 0 12px;
+  border-top: 1px solid color-mix(in srgb, var(--t3-line) 65%, transparent);
+  color: var(--t3-muted); font-size: 12px; line-height: 16px;
+}
+
+/* ---- メニュー ---- */
+.t3-menu {
+  position: fixed; z-index: 50; min-width: 216px; max-height: calc(100dvh - 16px); padding: 4px;
+  border-radius: 8px; box-shadow: var(--t3-shadow-menu); outline: 0;
+}
+.t3-menu-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 4px 8px;
+  border: 0; border-radius: 4px; background: none; text-align: left; cursor: pointer;
+}
+.t3-menu-item:hover { background: var(--t3-hover); }
+.t3-menu-item svg, .t3-menu-hint { color: var(--t3-muted); }
+.t3-menu-item:hover .t3-menu-hint { color: var(--t3-muted-on-float-hover); }
+.t3-menu-check { flex: none; width: 16px; }
+.t3-menu-hint { margin-left: auto; font-size: 12px; }
+/* 文を選んだ時の操作。横に並ぶ小さなメニュー */
+.t3-selection { display: flex; width: max-content; min-width: 0; padding: 3px; }
+.t3-selection .t3-menu-item { width: auto; font-size: 12px; line-height: 16px; white-space: nowrap; }
+.t3-selection .t3-menu-item > svg { width: 14px; height: 14px; stroke-width: 2; }
+.t3-selection .t3-menu-hint { padding-left: 8px; }
+.t3-menu-line { height: 1px; margin: 4px 8px; background: var(--t3-line); }
+
+/* ---- PDFの帯。親は position: relative、紙の領域は top: 40px から ---- */
+.t3-pdfbar {
+  position: absolute; inset: 0 0 auto; z-index: 5;
+  display: flex; align-items: center; gap: 4px; height: 40px; padding: 0 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--t3-line) 60%, transparent);
+  background: var(--t3-bg); font-size: 12px; line-height: 16px;
+}
+.t3-pdfbar svg { width: 14px; height: 14px; stroke-width: 2; }
+.t3-pdfbar-page { margin: 0 auto 0 8px; color: var(--t3-muted); font-variant-numeric: tabular-nums; }
+.t3-pdfbar-gap { width: 8px; }
+.t3-pdfbar-zoom {
+  min-width: 56px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: none;
+  text-align: center; font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.t3-pdfbar-zoom:hover { background: var(--t3-hover); }
+
+/* ---- 知らせ ---- */
+.t3-toast {
+  position: fixed; bottom: 20px; left: 50%; z-index: 60; translate: -50% 0;
+  display: flex; align-items: center; gap: 4px; height: 36px; padding: 0 16px 0 12px;
+  border-radius: 12px; box-shadow: var(--t3-shadow-menu); font-size: 12px; white-space: nowrap;
+}
+.t3-toast.has-action { padding-right: 4px; }
+.t3-toast .t3-btn { font-size: 12px; }
+
+/* ---- 共通の状態 ---- */
+:is(.t3-btn, .t3-icon-btn, .t3-point, .t3-seg > button, .t3-field, .t3-select, .t3-card-row, .t3-menu-item, .t3-pdfbar-zoom):disabled { opacity: .4; pointer-events: none; }
+
+:is(.t3-btn, .t3-icon-btn, .t3-point, .t3-seg > button, .t3-select, .t3-card-row, .t3-menu-item, .t3-pdfbar-zoom):focus-visible {
+  outline: 0; box-shadow: inset 0 0 0 2px var(--t3-blue);
+}
+.t3-field:focus, .t3-select[aria-expanded="true"] {
+  border-color: var(--t3-blue);
+  box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--t3-blue) 24%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .t3, .t3 *, .t3-btn, .t3-icon-btn { transition: none !important; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .t3-glass { background: var(--t3-float); backdrop-filter: none; }
+}
+@media (forced-colors: active) {
+  .t3-icon-btn.is-on, .t3-point.is-on, .t3-seg > button.is-on, .t3-card-row.is-on { outline: 2px solid Highlight; }
+}
+
+/* ======================= 2回目で足した部品 ======================= */
+:where(.t3-dialog, .t3-veil, .t3-box, .t3-notice, .t3-switch, .t3-drop, .t3-table) {
+  box-sizing: border-box;
+  color: var(--t3-ink);
+  font: 400 14px/20px var(--t3-font);
+  font-synthesis: none;
+  font-feature-settings: normal;
+  letter-spacing: 0;
+  -webkit-font-smoothing: antialiased;
+}
+:where(.t3-dialog, .t3-box, .t3-notice, .t3-drop, .t3-table) svg { width: 16px; height: 16px; flex: none; stroke-width: 1.75; }
+
+/* ---- 字 ---- */
+.t3-title { margin: 0; padding: 0 16px 10px; font-size: 16px; line-height: 28px; font-weight: 600; }   /* 節の題 */
+.t3-small { font-size: 12px; line-height: 16px; }                                                      /* 小さい字（1行） */
+.t3-small.is-lines { line-height: 18px; }                                                              /* 2行以上 */
+.t3-muted { color: var(--t3-muted); }
+.t3-warn { color: var(--t3-warn); }
+.t3-label { display: block; margin: 14px 0 6px; color: var(--t3-muted); font-size: 12px; line-height: 16px; font-weight: 500; }
+.t3-link { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; text-decoration-color: var(--t3-input-line); text-underline-offset: 3px; cursor: pointer; }
+.t3-link:hover { text-decoration-color: currentColor; }
+.t3-kbd {
+  display: inline-block; padding: 1px 5px; border-radius: 4px;
+  background: color-mix(in srgb, var(--t3-ink) 7%, transparent); color: var(--t3-muted-on-gray);
+  font: 500 11px/16px var(--t3-font); white-space: nowrap;
+}
+
+/* ---- 設定・課題の箱 ---- */
+.t3-box {
+  border: 1px solid color-mix(in srgb, var(--t3-line) 60%, transparent); border-radius: 12px;
+  background: color-mix(in srgb, var(--t3-float) 40%, transparent); box-shadow: 0 1px 2px rgb(0 0 0 / .05);
+}
+.t3-box-row { display: flex; align-items: center; gap: 16px; padding: 12px 16px; }
+.t3-box-row + .t3-box-row { border-top: 1px solid color-mix(in srgb, var(--t3-line) 60%, transparent); }
+.t3-box-row.is-tight { gap: 8px; padding: 8px 16px; }                 /* 入力欄が並ぶ行（設問の行など） */
+.t3-box-row.is-sub { gap: 8px; padding: 8px 16px; border-top: 0; }    /* 上の行に付く続きの行 */
+.t3-box-main { flex: 1; min-width: 0; }
+.t3-box-title { font-weight: 500; }
+.t3-box-desc { margin-top: 4px; color: var(--t3-muted); font-size: 12px; line-height: 18px; }
+.t3-box-key { flex: none; width: 120px; font-weight: 500; }
+
+/* 講評の箱: 1つの箱に、名前つきの欄を行で並べる。欄そのものの枠は出さない */
+.t3-notebox > label { display: block; padding: 10px 16px 8px; }
+.t3-notebox > label + label { border-top: 1px solid color-mix(in srgb, var(--t3-line) 60%, transparent); }
+.t3-notebox > label > span:first-child { display: flex; align-items: center; gap: 8px; color: var(--t3-muted-on-gray); font-size: 12px; line-height: 16px; font-weight: 500; }
+.t3-notebox .t3-field { height: auto; min-height: 24px; padding: 2px 0 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+.t3-notebox .t3-field.is-area { min-height: 24px; max-height: 240px; }
+.t3-notebox > label:focus-within { box-shadow: inset 0 0 0 1px var(--t3-blue), inset 0 0 0 3px color-mix(in srgb, var(--t3-blue) 24%, transparent); }
+.t3-notebox > label:first-child { border-radius: 12px 12px 0 0; }
+.t3-notebox > label:last-child { border-radius: 0 0 12px 12px; }
+.t3-notebox > label:only-child { border-radius: 12px; }
+
+/* ---- スイッチ ---- */
+.t3-switch { flex: none; width: 30px; height: 18px; padding: 2px; border: 0; border-radius: 9px; background: var(--t3-input-line); cursor: pointer; }
+.t3-switch::after { content: ""; display: block; width: 14px; height: 14px; border-radius: 9px; background: #fff; transition: margin var(--t3-time); }
+.t3-switch[aria-checked="true"] { background: var(--t3-blue); }
+.t3-switch[aria-checked="true"]::after { margin-left: 12px; }
+.t3-switch:focus-visible { outline: 2px solid var(--t3-blue); outline-offset: 2px; }
+.t3-switch:disabled { opacity: .4; pointer-events: none; }
+
+/* ---- 窓。後ろは暗くしない ---- */
+.t3-veil {
+  position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 16px;
+  background: color-mix(in srgb, var(--t3-bg) 60%, transparent); backdrop-filter: blur(4px);
+}
+.t3-dialog {
+  display: flex; flex-direction: column; width: 680px; max-width: 100%; max-height: calc(100dvh - 32px); padding-bottom: 24px;
+  border: 1px solid color-mix(in srgb, var(--t3-ink) 10%, transparent); border-radius: 16px;
+  background: var(--t3-bg); box-shadow: var(--t3-shadow-dialog); outline: 0;
+}
+.t3-dialog-head { display: flex; align-items: center; gap: 4px; flex: none; height: 52px; padding: 0 12px 0 24px; }
+.t3-dialog-head > h2 { flex: 1; min-width: 0; margin: 0; font-size: 16px; line-height: 28px; font-weight: 600; }
+.t3-dialog-body { min-height: 0; padding: 8px 24px 0; }
+.t3-dialog-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; flex: none; padding: 16px 24px 0; }
+
+/* ---- 画面の中に置く1行の知らせ（紙の上・窓の中）。赤は使わない ---- */
+.t3-notice {
+  display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; border-radius: 8px;
+  background: var(--t3-hover); font-size: 12px; line-height: 18px;
+}
+.t3-notice > svg { margin-top: 1px; color: var(--t3-muted); }
+.t3-notice.is-warn > svg { color: var(--t3-warn); }
+.t3-notice > div { flex: 1; min-width: 0; }
+
+/* ---- PDFを置く所 ---- */
+.t3-drop {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  width: 100%; height: 176px; padding: 0 16px; border: 1px dashed color-mix(in srgb, var(--t3-ink) 24%, transparent); border-radius: 12px; background: none;
+  text-align: center; cursor: pointer;
+}
+.t3-drop:hover, .t3-drop.is-over { background: var(--t3-hover); }
+/* 乗せた面（灰色）の上の弱い字は、濃い方を使う */
+:is(.t3-drop:hover, .t3-drop.is-over, .t3-box-press:hover) .t3-muted { color: var(--t3-muted-on-gray); }
+.t3-drop:focus-visible { outline: 0; box-shadow: inset 0 0 0 2px var(--t3-blue); }
+
+/* ---- 一覧の表（下のパネル）。線は引かず、行に面を付ける ---- */
+.t3-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; line-height: 16px; }
+.t3-table th { position: sticky; top: 0; z-index: 1; height: 24px; padding: 0 8px; background: var(--t3-bg); color: var(--t3-muted); font-size: 11px; font-weight: 500; text-align: left; white-space: nowrap; }
+.t3-table td { height: 28px; padding: 0 8px; }
+.t3-table td:first-child { border-radius: 6px 0 0 6px; }
+.t3-table td:last-child { border-radius: 0 6px 6px 0; }
+.t3-table tbody tr:hover > td, .t3-table tr.is-on > td { background: var(--t3-hover); }
+
+@media (prefers-reduced-motion: reduce) {
+  .t3-switch::after { transition: none !important; }
+}
+
+/* ---- 左の一覧の行。値は T3 Code の sidebar-row（高さ60・左右10・上下8・角丸6、選んだ行は白＋細い線） ---- */
+.t3-side-row { position: relative; border-radius: 6px; }
+.t3-side-row:hover { background: var(--t3-row-hover); }
+.t3-side-row.is-on { background: var(--t3-row-on); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t3-line) 70%, transparent); }
+.t3-side-row > button { display: block; width: 100%; height: 60px; padding: 8px 10px; border: 0; border-radius: 6px; background: none; text-align: left; cursor: pointer; }
+.t3-side-top { display: flex; align-items: center; gap: 6px; height: 18px; color: var(--t3-muted-on-gray); font-size: 12px; line-height: 16px; }
+.t3-side-badge {
+  display: grid; place-items: center; flex: none; width: 16px; height: 16px; border-radius: 4px;
+  background: oklch(.92 .04 var(--hue)); color: oklch(.42 .09 var(--hue)); font-size: 9px; line-height: 1; font-weight: 600;
+}
+.t3-side-time { flex: none; }
+.t3-side-name { margin-top: 4px; color: color-mix(in srgb, var(--t3-ink) 75%, transparent); font-size: 14px; line-height: 22px; }
+.t3-side-row:is(:hover, :focus-within, .is-on) .t3-side-name { color: var(--t3-ink); }
+.t3-side-tools { position: absolute; top: 3px; right: 4px; display: flex; opacity: 0; pointer-events: none; }
+.t3-side-tools > .t3-icon-btn { width: 26px; }
+.t3-side-row:hover > .t3-side-tools, .t3-side-tools:has(:focus-visible, [aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+.t3-side-row:hover .t3-side-time, .t3-side-row:has(.t3-side-tools :focus-visible, .t3-side-tools [aria-expanded="true"]) .t3-side-time { visibility: hidden; }
+:root[data-theme="dark"] .t3-side-badge { background: oklch(.32 .05 var(--hue)); color: oklch(.86 .07 var(--hue)); }
+:root[data-theme="dark"] :is(button.t3-card-row:hover, .t3-card-row.is-on) { background: rgb(255 255 255 / .09); }
+
+/* リンクで開ける版の、最初の用意 */
+.t3-boot { display: grid; justify-items: center; align-content: center; gap: 12px; min-height: 100vh; padding: 24px; text-align: center; }
+.t3-boot h1 { margin: 0; font-size: 16px; line-height: 28px; font-weight: 600; }
+.t3-boot p { margin: 0; font-size: 14px; line-height: 20px; }
+.t3-boot small { font-size: 12px; line-height: 16px; color: var(--t3-muted); }
+.t3-boot pre { max-width: min(640px, 100%); max-height: 200px; overflow: auto; font-size: 11px; text-align: left; white-space: pre-wrap; color: var(--t3-muted); }
+.t3-boot-bar { width: 240px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--t3-line, #e8e8ea); }
+.t3-boot-bar i { display: block; width: 0; height: 100%; border-radius: 2px; background: currentColor; transition: width .4s; }

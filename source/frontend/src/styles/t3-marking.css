@@ -1,0 +1,120 @@
+/* marking 担当が足す、この画面だけの見た目。名前は t3- で始める */
+
+/* ---- 紙 ---- */
+.t3-paper { box-shadow: 0 0 0 1px var(--t3-line); }
+.t3-sheet { background: var(--paper); }
+:root[data-theme="dark"] .t3-sheet { filter: brightness(.92); }
+
+/* 紙の上にじかに置く字とボタン。暗い画面でも、明るい画面の値で出す */
+.t3-on-paper {
+  --t3-ink: #18181b;
+  --t3-muted: var(--paper-muted);
+  --t3-control: #fff;
+  --t3-line: #e4e4e7;
+  --t3-press: rgb(212 212 216 / .64);
+  --t3-hover: #f4f4f5;
+  --t3-input-line: #d4d4d8;
+  --t3-edge: 0 1px 2px rgb(0 0 0 / .05), inset 0 -1px 0 rgb(0 0 0 / .04);
+}
+
+/* なぞっている間の筆の跡 */
+.t3-trace { stroke: var(--paper-select); stroke-opacity: .22; }
+
+/* 枠の外をなぞった所と、そこに出す問いかけ */
+.t3-outside {
+  border: 1px dashed var(--paper-gray);
+  background: color-mix(in srgb, var(--paper-select) 10%, transparent);
+}
+.t3-prompt { padding: 12px; border-radius: 16px; box-shadow: var(--t3-shadow-menu); }
+
+/* ---- 得点欄の所で付けるボタン（○×・加点）。道具なので赤にしない。大きさは lib/paperScore.ts の CONTROL_SIZE ---- */
+.t3-mark {
+  position: absolute; z-index: 1; display: flex; box-sizing: border-box; overflow: hidden;
+  border: 1px solid var(--t3-input-line); border-radius: 6px; background: var(--t3-control);
+  color: var(--t3-ink); font: 400 12px/16px var(--t3-font); transform-origin: 0 0;
+}
+:root[data-theme="dark"] .t3-mark { filter: brightness(.92); }
+.t3-mark.is-active { border-color: var(--t3-ink); }
+/* 点がもう紙に刷られている設問は、欄に乗せた時だけボタンを出す */
+.t3-mark.is-printed:not(:hover, :focus-within) { opacity: 0; }
+.t3-mark-now { flex: 1; min-width: 0; align-self: center; color: var(--t3-muted); font-size: 11px; line-height: 16px; text-align: center; white-space: nowrap; }
+.t3-mark.is-points { flex-wrap: wrap; align-content: flex-start; }
+.t3-mark.is-points > .t3-mark-now { flex: 0 0 100%; }
+.t3-mark-cell, .t3-mark-more {
+  display: grid; place-items: center; box-sizing: border-box; flex: none; width: 24px; height: 24px; padding: 0;
+  border: 1px solid transparent; border-radius: 5px; background: none; color: var(--t3-ink);
+  font: 400 12px/16px var(--t3-font); font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.t3-mark-cell > svg { width: 14px; height: 14px; stroke-width: 2; }
+.t3-mark-cell:hover, .t3-mark-more:hover { background: var(--t3-hover); }
+.t3-mark-cell.is-on { border-color: var(--t3-ink); background: var(--t3-press); font-weight: 600; }
+.t3-mark-more { display: flex; flex: 1; align-items: center; justify-content: center; gap: 1px; width: auto; white-space: nowrap; }
+.t3-mark-more > svg { width: 12px; height: 12px; stroke-width: 2; }
+:is(.t3-mark-cell, .t3-mark-more):focus-visible { outline: 0; box-shadow: inset 0 0 0 2px var(--t3-blue); }
+
+/* 項目ごとの点（得点欄から開く一覧と、点と設問のカード） */
+.t3-item-list { width: 280px; padding: 6px; }
+.t3-item-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-height: 32px; padding: 4px 0; font-size: 12px; line-height: 16px; }
+.t3-item-list > .t3-item-row { padding: 4px 6px; border-radius: 4px; }
+.t3-item-list > .t3-item-row.is-on { background: var(--t3-hover); }
+.t3-item-row > span:first-child { flex: 1 1 96px; min-width: 0; overflow-wrap: anywhere; }
+.t3-item-cells { display: flex; flex-wrap: wrap; gap: 2px; }
+
+/* ---- 答案と解答解説を並べる ---- */
+/* 指摘の欄の列（304 = カード 280 ＋ 左右 12）。紙には重ならない */
+.t3-lane { position: relative; flex: none; width: 304px; border-left: 1px solid var(--t3-line); }
+/* 狭い窓で解答解説に重ねるカードは、下の字が透けて読みにくくならないよう、透かさない */
+.t3-under-card .t3-card { background: var(--t3-float); backdrop-filter: none; box-shadow: var(--t3-shadow-menu); }
+/* 解答解説の上に置く「合計」の行。一覧を開いても、解答解説を半分より多くは押し下げない */
+.t3-total-strip { display: flex; flex-direction: column; flex: none; max-height: 45%; border-bottom: 1px solid var(--t3-line); }
+
+/* ---- 「合計」の行の、開け閉めの印 ---- */
+.t3-card-row > .t3-fold-mark { width: 14px; height: 14px; stroke-width: 2; transition: rotate var(--t3-time); }
+.t3-card-row[aria-expanded="true"] > .t3-fold-mark { rotate: 180deg; }
+
+/* ---- 点の「ほか」の欄。選んでいる時は、点のボタンと同じ見た目 ---- */
+.t3-other.is-on:not(:focus) { border-color: var(--t3-ink); background: var(--t3-press); box-shadow: inset 0 0 0 1px var(--t3-ink); font-weight: 600; }
+
+/* ---- 狭い窓で、左の一覧を重ねた時の後ろ。暗くしない ---- */
+.t3-scrim { border: 0; background: color-mix(in srgb, var(--t3-bg) 60%, transparent); backdrop-filter: blur(4px); }
+
+/* ---- パネルの境目の当たり（8px）。線そのものは親の1px ---- */
+.t3-resize { position: absolute; touch-action: none; }
+.t3-resize.is-x { top: 0; bottom: 0; left: -3.5px; width: 8px; cursor: col-resize; }
+.t3-resize.is-y { left: 0; right: 0; top: -3.5px; height: 8px; cursor: row-resize; }
+.t3-resize::after { content: ""; position: absolute; inset: 0; transition: background-color var(--t3-time); }
+.t3-resize.is-x::after { left: 3px; right: 3px; }
+.t3-resize.is-y::after { top: 3px; bottom: 3px; }
+.t3-resize:hover::after { background: var(--t3-input-line); }
+.t3-resize.is-dragging::after { background: var(--t3-muted); }
+.t3-resize:focus-visible { outline: none; }
+.t3-resize:focus-visible::after { background: var(--t3-blue); }
+
+@media (prefers-reduced-motion: reduce) {
+  .t3-resize::after { transition: none; }
+}
+
+/* ---- 紙の講評欄・氏名欄・一言欄。押すと、右のカードに書く所が開く ---- */
+.t3-sheet-field { position: absolute; z-index: 1; padding: 0; border: 1px solid transparent; border-radius: 4px; background: none; cursor: pointer; }
+.t3-sheet-field:hover { border-color: var(--paper-gray); background: color-mix(in srgb, var(--paper-ink) 3%, transparent); }
+.t3-sheet-field.is-empty { border: 1px dashed var(--paper-gray); }
+.t3-sheet-field:focus-visible { outline: 2px solid var(--t3-blue); outline-offset: 1px; }
+.t3-sheet-overall {
+  position: absolute; color: var(--paper-red); font-family: "Tensaku Inter", "Tensaku Zen Maru", "Hiragino Maru Gothic ProN", sans-serif;
+  text-align: left; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.t3-sheet-hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--paper-muted); font-size: 12px; }
+
+/* ---- カードの中の、書く欄（講評・氏名・短評）。値は指摘のカードと同じ ---- */
+.t3-card-form { padding: 12px; }
+.t3-card-form.is-inner { padding: 2px 10px 10px; }
+.t3-card-form > label { display: block; margin: 14px 0 6px; color: var(--t3-muted); font-size: 12px; line-height: 16px; font-weight: 500; }
+.t3-card-form.is-inner > label { margin-top: 4px; }
+.t3-card-form .t3-field { width: 100%; }
+.t3-card-form .t3-field.is-short { min-height: 32px; }
+.t3-card-form .t3-field.is-tall { min-height: 200px; max-height: none; }
+.t3-card-title { display: flex; align-items: center; height: 28px; margin: -4px -4px 0 0; font-weight: 500; }
+.t3-card-title > span { flex: 1; }
+
+/* 右の列のカードの上には帯がないので、列の上端にそろえる */
+.t3-lane .t3-card { top: 12px; max-height: calc(100% - 24px); }
